@@ -3,7 +3,9 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use dryrun_api::{Change, Conflict, ConflictKind, Error, ReadView, RelPath, TxId, TxState};
+use dryrun_api::{
+    Change, CheckpointId, Conflict, ConflictKind, Error, ReadView, RelPath, TxId, TxState,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use xxhash_rust::xxh3::xxh3_128;
 
@@ -261,6 +263,94 @@ impl Store {
     /// Rolls back transaction `tx` without modifying the real folder.
     pub fn rollback(&mut self, tx: TxId) -> Result<(), Error> {
         self.transition(tx, TxState::RolledBack)?;
+        Ok(())
+    }
+
+    /// Appends a new checkpoint branching from the current head checkpoint.
+    pub fn checkpoint(&mut self, tx: TxId) -> Result<CheckpointId, Error> {
+        self.ensure_writable_state(tx)?;
+        let raw_tx = raw_tx_id(tx)?;
+        let now = unix_timestamp_secs()?;
+
+        let db_tx = self.conn.transaction().map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to begin checkpoint transaction for {tx}: {e}"),
+        })?;
+
+        let cp_id = append_checkpoint_row(&db_tx, raw_tx, None, now)?;
+        set_head_checkpoint(&db_tx, raw_tx, cp_id, now)?;
+
+        db_tx.commit().map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to commit checkpoint for {tx}: {e}"),
+        })?;
+
+        let raw_u64 = u64::try_from(cp_id).map_err(|_| Error::Engine {
+            path: None,
+            message: format!("invalid checkpoint id: {cp_id}"),
+        })?;
+        Ok(CheckpointId::new(raw_u64))
+    }
+
+    /// Returns the current head checkpoint for `tx`, if any.
+    pub fn head_checkpoint(&self, tx: TxId) -> Result<Option<CheckpointId>, Error> {
+        let head = self.head_checkpoint_raw(tx)?;
+        head.map(|id| {
+            u64::try_from(id)
+                .map(CheckpointId::new)
+                .map_err(|_| Error::Engine {
+                    path: None,
+                    message: format!("invalid checkpoint id: {id}"),
+                })
+        })
+        .transpose()
+    }
+
+    /// Rewinds `tx`'s head to `checkpoint` so later mutations branch from it.
+    pub fn rewind(&mut self, tx: TxId, checkpoint: CheckpointId) -> Result<(), Error> {
+        self.ensure_writable_state(tx)?;
+        let raw_tx = raw_tx_id(tx)?;
+        let raw_cp = i64::try_from(checkpoint.as_u64())
+            .map_err(|_| Error::CheckpointNotFound { tx, checkpoint })?;
+        let now = unix_timestamp_secs()?;
+
+        let db_tx = self.conn.transaction().map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to begin rewind transaction for {tx}: {e}"),
+        })?;
+
+        let belongs_to_tx: bool = db_tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM checkpoints WHERE id = ?1 AND tx_id = ?2)",
+                params![raw_cp, raw_tx],
+                |row| row.get(0),
+            )
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to verify {checkpoint} for {tx}: {e}"),
+            })?;
+
+        if !belongs_to_tx {
+            return Err(Error::CheckpointNotFound { tx, checkpoint });
+        }
+
+        set_head_checkpoint(&db_tx, raw_tx, raw_cp, now)?;
+        db_tx
+            .execute(
+                "INSERT INTO events (tx_id, kind, from_state, to_state, detail, created_at)
+                 VALUES (?1, 'rewind', NULL, NULL, ?2, ?3)",
+                params![raw_tx, checkpoint.to_string(), now],
+            )
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to record rewind event for {tx}: {e}"),
+            })?;
+
+        db_tx.commit().map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to commit rewind for {tx}: {e}"),
+        })?;
+
         Ok(())
     }
 
@@ -836,7 +926,7 @@ fn parse_conflict_kind(raw: &str) -> Result<ConflictKind, Error> {
 #[cfg(test)]
 mod tests {
     use crate::store::{Store, StoreConfig};
-    use dryrun_api::{Change, ConflictKind, Error, ReadView, RelPath, TxState};
+    use dryrun_api::{Change, CheckpointId, ConflictKind, Error, ReadView, RelPath, TxState};
     use tempfile::TempDir;
 
     fn rel(raw: &str) -> RelPath {
@@ -940,5 +1030,98 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].path, rel("a.txt"));
         assert_eq!(conflicts[0].kind, ConflictKind::ModifiedOnBoth);
+    }
+
+    #[test]
+    fn rewinds_head_and_branches_subsequent_writes() {
+        let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        std::fs::write(workspace.path().join("doc.txt"), b"base")
+            .unwrap_or_else(|e| panic!("write doc: {e}"));
+
+        let mut store = Store::open(StoreConfig::new(data_dir.path()))
+            .unwrap_or_else(|e| panic!("open store: {e}"));
+        let tx = store
+            .begin_at(workspace.path())
+            .unwrap_or_else(|e| panic!("begin: {e}"));
+        assert_eq!(store.head_checkpoint(tx), Ok(None));
+
+        // Mutation 1 -> checkpoint cp1
+        store
+            .write(tx, &rel("doc.txt"), b"v1")
+            .unwrap_or_else(|e| panic!("write v1: {e}"));
+        let cp1 = store
+            .head_checkpoint(tx)
+            .unwrap_or_else(|e| panic!("head cp1: {e}"))
+            .unwrap_or_else(|| panic!("expected cp1"));
+
+        // Explicit checkpoint + Mutation 2 -> branch A
+        let cp_mid = store
+            .checkpoint(tx)
+            .unwrap_or_else(|e| panic!("checkpoint: {e}"));
+        assert_ne!(cp_mid, cp1);
+
+        store
+            .write(tx, &rel("doc.txt"), b"branch-a")
+            .unwrap_or_else(|e| panic!("write branch-a: {e}"));
+        store
+            .write(tx, &rel("only_a.txt"), b"a")
+            .unwrap_or_else(|e| panic!("write only_a: {e}"));
+        let cp_branch_a = store
+            .head_checkpoint(tx)
+            .unwrap_or_else(|e| panic!("head branch-a: {e}"))
+            .unwrap_or_else(|| panic!("expected cp_branch_a"));
+
+        assert_eq!(
+            store.read(tx, &rel("doc.txt"), ReadView::Shadow),
+            Ok(b"branch-a".to_vec())
+        );
+
+        // Rewind to cp1 and write branch B.
+        store
+            .rewind(tx, cp1)
+            .unwrap_or_else(|e| panic!("rewind to cp1: {e}"));
+        assert_eq!(store.head_checkpoint(tx), Ok(Some(cp1)));
+        assert_eq!(
+            store.read(tx, &rel("doc.txt"), ReadView::Shadow),
+            Ok(b"v1".to_vec())
+        );
+        assert_eq!(
+            store.read(tx, &rel("only_a.txt"), ReadView::Shadow),
+            Err(Error::PathNotFound {
+                path: rel("only_a.txt")
+            })
+        );
+
+        store
+            .write(tx, &rel("doc.txt"), b"branch-b")
+            .unwrap_or_else(|e| panic!("write branch-b: {e}"));
+        assert_eq!(
+            store.read(tx, &rel("doc.txt"), ReadView::Shadow),
+            Ok(b"branch-b".to_vec())
+        );
+
+        // Branch A is still intact and reachable by rewinding to cp_branch_a.
+        store
+            .rewind(tx, cp_branch_a)
+            .unwrap_or_else(|e| panic!("rewind to branch-a: {e}"));
+        assert_eq!(
+            store.read(tx, &rel("doc.txt"), ReadView::Shadow),
+            Ok(b"branch-a".to_vec())
+        );
+        assert_eq!(
+            store.read(tx, &rel("only_a.txt"), ReadView::Shadow),
+            Ok(b"a".to_vec())
+        );
+
+        // Unknown checkpoint fails with CheckpointNotFound.
+        let missing_cp = CheckpointId::new(99_999);
+        assert_eq!(
+            store.rewind(tx, missing_cp),
+            Err(Error::CheckpointNotFound {
+                tx,
+                checkpoint: missing_cp
+            })
+        );
     }
 }
