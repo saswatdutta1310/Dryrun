@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use dryrun_api::{
     Change, CheckpointId, CommitReport, Conflict, ConflictKind, Error, ReadView, RelPath,
-    Resolution, Selection, TxId, TxState,
+    Resolution, Selection, ShadowEngine, TxId, TxRecord, TxState, TxStatus,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use xxhash_rust::xxh3::xxh3_128;
@@ -19,7 +19,9 @@ use crate::journal::{
 };
 use crate::lock::{LockGuard, acquire_locks};
 use crate::manifest::{EntryKind, SAMPLED_HASH_THRESHOLD_BYTES, hash_open_file};
-use crate::store::{Store, unix_timestamp_secs};
+use crate::store::{
+    Store, StoreConfig, normalize_root, parse_state, path_to_str, unix_timestamp_secs,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShadowEntry {
@@ -833,6 +835,87 @@ impl Store {
         Ok(out)
     }
 
+    /// Returns the status snapshot for transaction `tx`.
+    pub fn status(&self, tx: TxId) -> Result<TxStatus, Error> {
+        let state = self.transaction_state(tx)?;
+        let checkpoint = self.head_checkpoint(tx)?;
+        Ok(TxStatus {
+            id: tx,
+            state,
+            checkpoint,
+        })
+    }
+
+    /// Lists all file paths visible in `tx`'s shadow workspace.
+    pub fn list(&self, tx: TxId) -> Result<Vec<RelPath>, Error> {
+        let head = self.head_checkpoint_raw(tx)?;
+        let ancestors = ancestor_checkpoints(&self.conn, head)?;
+        let raw_tx = raw_tx_id(tx)?;
+
+        let manifest_files = self.manifest_file_hashes(raw_tx)?;
+        let touched = collect_touched_paths(&self.conn, raw_tx, &ancestors)?;
+
+        let mut visible: BTreeSet<RelPath> = manifest_files.into_keys().collect();
+        for (path, state) in touched {
+            match state {
+                ShadowEntry::Overlay(_) => {
+                    visible.insert(path);
+                }
+                ShadowEntry::Whiteout => {
+                    visible.remove(&path);
+                }
+                ShadowEntry::Untouched => {}
+            }
+        }
+
+        Ok(visible.into_iter().collect())
+    }
+
+    /// Returns the transaction history for `root`, ordered from oldest to newest.
+    pub fn history_for_root(&self, root: &Path) -> Result<Vec<TxRecord>, Error> {
+        let normalized = normalize_root(root)?;
+        let root_str = path_to_str(&normalized)?;
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, state, summary FROM transactions WHERE root = ?1 ORDER BY id ASC")
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to prepare history query: {e}"),
+            })?;
+
+        let rows = stmt
+            .query_map([root_str], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to query history: {e}"),
+            })?;
+
+        let mut records = Vec::new();
+        for r in rows {
+            let (raw_id, state_raw, summary) = r.map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to read history row: {e}"),
+            })?;
+            let id_u64 = u64::try_from(raw_id).map_err(|_| Error::Engine {
+                path: None,
+                message: format!("invalid transaction id in history: {raw_id}"),
+            })?;
+            records.push(TxRecord {
+                id: TxId::new(id_u64),
+                state: parse_state(&state_raw)?,
+                summary,
+            });
+        }
+        Ok(records)
+    }
+
     pub(crate) fn tx_root(&self, tx: TxId) -> Result<PathBuf, Error> {
         let raw_tx = raw_tx_id(tx)?;
         let root_str: Option<String> = self
@@ -1499,6 +1582,98 @@ fn check_post_commit_file(
                 disk_path.display()
             ),
         }),
+    }
+}
+
+/// [`ShadowEngine`] implementation bound to a single workspace root and [`Store`].
+pub struct WorkspaceEngine {
+    store: Store,
+    root: PathBuf,
+}
+
+impl WorkspaceEngine {
+    #[must_use]
+    pub fn new(store: Store, root: impl Into<PathBuf>) -> Self {
+        Self {
+            store,
+            root: root.into(),
+        }
+    }
+
+    pub fn open(config: StoreConfig, root: impl Into<PathBuf>) -> Result<Self, Error> {
+        let store = Store::open(config)?;
+        Ok(Self::new(store, root))
+    }
+
+    #[must_use]
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    pub fn store_mut(&mut self) -> &mut Store {
+        &mut self.store
+    }
+}
+
+impl ShadowEngine for WorkspaceEngine {
+    fn begin(&mut self) -> Result<TxId, Error> {
+        self.store.begin_at(&self.root)
+    }
+
+    fn status(&self, tx: TxId) -> Result<TxStatus, Error> {
+        self.store.status(tx)
+    }
+
+    fn list(&self, tx: TxId) -> Result<Vec<RelPath>, Error> {
+        self.store.list(tx)
+    }
+
+    fn read(&self, tx: TxId, path: &RelPath, view: ReadView) -> Result<Vec<u8>, Error> {
+        self.store.read(tx, path, view)
+    }
+
+    fn write(&mut self, tx: TxId, path: &RelPath, contents: &[u8]) -> Result<(), Error> {
+        self.store.write(tx, path, contents)
+    }
+
+    fn delete(&mut self, tx: TxId, path: &RelPath) -> Result<(), Error> {
+        self.store.delete(tx, path)
+    }
+
+    fn rename(&mut self, tx: TxId, from: &RelPath, to: &RelPath) -> Result<(), Error> {
+        self.store.rename(tx, from, to)
+    }
+
+    fn checkpoint(&mut self, tx: TxId) -> Result<CheckpointId, Error> {
+        self.store.checkpoint(tx)
+    }
+
+    fn rewind(&mut self, tx: TxId, checkpoint: CheckpointId) -> Result<(), Error> {
+        self.store.rewind(tx, checkpoint)
+    }
+
+    fn changes(&self, tx: TxId) -> Result<Vec<Change>, Error> {
+        self.store.changes(tx)
+    }
+
+    fn commit(&mut self, tx: TxId, selection: &Selection) -> Result<CommitReport, Error> {
+        self.store.commit(tx, selection)
+    }
+
+    fn resolve(&mut self, tx: TxId, path: &RelPath, resolution: Resolution) -> Result<(), Error> {
+        self.store.resolve(tx, path, resolution)
+    }
+
+    fn rollback(&mut self, tx: TxId) -> Result<(), Error> {
+        self.store.rollback(tx)
+    }
+
+    fn undo(&mut self, tx: TxId) -> Result<TxId, Error> {
+        self.store.undo(tx)
+    }
+
+    fn history(&self) -> Result<Vec<TxRecord>, Error> {
+        self.store.history_for_root(&self.root)
     }
 }
 
@@ -2382,5 +2557,62 @@ mod tests {
             std::fs::read(&file_path).unwrap_or_else(|e| panic!("read doc: {e}")),
             b"v3-newer-edit"
         );
+    }
+
+    #[test]
+    fn history_is_scoped_per_root_and_workspace_engine_implements_shadow_engine() {
+        use super::WorkspaceEngine;
+        use dryrun_api::ShadowEngine;
+
+        let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+        let ws1 = TempDir::new().unwrap_or_else(|e| panic!("ws1: {e}"));
+        let ws2 = TempDir::new().unwrap_or_else(|e| panic!("ws2: {e}"));
+        std::fs::write(ws1.path().join("a.txt"), b"v1")
+            .unwrap_or_else(|e| panic!("write ws1: {e}"));
+        std::fs::write(ws2.path().join("b.txt"), b"other")
+            .unwrap_or_else(|e| panic!("write ws2: {e}"));
+
+        // Create a transaction on ws2 using the same store.
+        {
+            let mut store = Store::open(StoreConfig::new(data_dir.path()))
+                .unwrap_or_else(|e| panic!("open: {e}"));
+            let tx_ws2 = store
+                .begin_at(ws2.path())
+                .unwrap_or_else(|e| panic!("begin ws2: {e}"));
+            store
+                .rollback(tx_ws2)
+                .unwrap_or_else(|e| panic!("rollback ws2: {e}"));
+        }
+
+        let mut engine = WorkspaceEngine::open(StoreConfig::new(data_dir.path()), ws1.path())
+            .unwrap_or_else(|e| panic!("open engine: {e}"));
+        let dyn_engine: &mut dyn ShadowEngine = &mut engine;
+
+        let tx1 = dyn_engine.begin().unwrap_or_else(|e| panic!("begin: {e}"));
+        dyn_engine
+            .write(tx1, &rel("a.txt"), b"v2")
+            .unwrap_or_else(|e| panic!("write a: {e}"));
+        dyn_engine
+            .write(tx1, &rel("c.txt"), b"new")
+            .unwrap_or_else(|e| panic!("write c: {e}"));
+
+        assert_eq!(dyn_engine.list(tx1), Ok(vec![rel("a.txt"), rel("c.txt")]));
+        dyn_engine
+            .commit(tx1, &Selection::All)
+            .unwrap_or_else(|e| panic!("commit: {e}"));
+
+        let undo_tx = dyn_engine.undo(tx1).unwrap_or_else(|e| panic!("undo: {e}"));
+        dyn_engine
+            .rollback(undo_tx)
+            .unwrap_or_else(|e| panic!("rollback undo: {e}"));
+
+        let history = dyn_engine
+            .history()
+            .unwrap_or_else(|e| panic!("history: {e}"));
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].id, tx1);
+        assert_eq!(history[0].state, TxState::Committed);
+        assert_eq!(history[1].id, undo_tx);
+        assert_eq!(history[1].state, TxState::RolledBack);
     }
 }

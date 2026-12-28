@@ -582,7 +582,7 @@ pub(crate) fn unix_timestamp_secs() -> Result<i64, Error> {
     })
 }
 
-fn normalize_root(root: &Path) -> Result<PathBuf, Error> {
+pub(crate) fn normalize_root(root: &Path) -> Result<PathBuf, Error> {
     if root.as_os_str().is_empty() {
         return Err(Error::Engine {
             path: None,
@@ -623,7 +623,7 @@ fn normalize_root(root: &Path) -> Result<PathBuf, Error> {
     Ok(normalized)
 }
 
-fn path_to_str(path: &Path) -> Result<&str, Error> {
+pub(crate) fn path_to_str(path: &Path) -> Result<&str, Error> {
     path.to_str().ok_or_else(|| Error::Engine {
         path: None,
         message: format!("path `{}` is not valid UTF-8", path.display()),
