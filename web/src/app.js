@@ -1,14 +1,22 @@
 import { createButton } from "./components.js";
 import { createIcon } from "./icons.js";
 import { INITIAL_HISTORY, INITIAL_TRANSACTION, PROGRESS_STEPS } from "./data.js";
+import { renderHistoryScreen } from "./screens/history.js";
 import { renderProgressScreen } from "./screens/progress.js";
 import { renderResultScreen } from "./screens/result.js";
 import { renderReviewScreen } from "./screens/review.js";
+import {
+  renderEmptyState,
+  renderErrorState,
+  renderLoadingState,
+} from "./screens/states.js";
 import { renderTaskScreen } from "./screens/task.js";
 import { getTheme, initTheme, toggleTheme } from "./theme.js";
 
 const appState = {
   screen: "review",
+  viewMode: "live", // "live" | "loading" | "empty" | "error"
+  historyQuery: "",
   tx: structuredClone(INITIAL_TRANSACTION),
   activeFileId: INITIAL_TRANSACTION.files[2].id,
   progressCompleted: PROGRESS_STEPS.length,
@@ -45,18 +53,40 @@ function renderHeader() {
       { id: "progress", label: "Progress" },
       { id: "review", label: "Review" },
       { id: "result", label: "Result" },
+      { id: "history", label: "History" },
     ];
     for (const tab of tabs) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "app-tab";
       btn.textContent = tab.label;
-      if (appState.screen === tab.id) {
+      if (appState.viewMode === "live" && appState.screen === tab.id) {
         btn.setAttribute("aria-current", "page");
       }
       btn.addEventListener("click", () => {
         clearTimer();
+        appState.viewMode = "live";
         appState.screen = tab.id;
+        renderApp();
+      });
+      nav.appendChild(btn);
+    }
+
+    for (const stateTab of [
+      { id: "loading", label: "Loading State" },
+      { id: "empty", label: "Empty State" },
+      { id: "error", label: "Error State" },
+    ]) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "app-tab";
+      btn.textContent = stateTab.label;
+      if (appState.viewMode === stateTab.id) {
+        btn.setAttribute("aria-current", "page");
+      }
+      btn.addEventListener("click", () => {
+        clearTimer();
+        appState.viewMode = stateTab.id;
         renderApp();
       });
       nav.appendChild(btn);
@@ -104,6 +134,54 @@ function renderApp() {
   const main = document.getElementById("app-main");
   if (!main) return;
   main.replaceChildren();
+
+  if (appState.viewMode === "loading") {
+    main.appendChild(
+      renderLoadingState({
+        title: "Loading workspace diff…",
+        description:
+          "Comparing shadow files, spreadsheet formulas, and PDF page counts.",
+      })
+    );
+    return;
+  }
+
+  if (appState.viewMode === "empty") {
+    main.appendChild(
+      renderEmptyState({
+        title: "No staged changes in this workspace",
+        description:
+          "Your real folder and shadow workspace are identical. Start a task to stage edits safely.",
+        actionLabel: "Start New Task",
+        onAction: () => {
+          appState.viewMode = "live";
+          appState.screen = "task";
+          renderApp();
+        },
+      })
+    );
+    return;
+  }
+
+  if (appState.viewMode === "error") {
+    main.appendChild(
+      renderErrorState({
+        what: "Commit blocked: 'notes.txt' was edited outside the transaction while tx-1 was open.",
+        next: "Run 'dryrun resolve notes.txt --keep-mine|--keep-agent|--keep-both' or inspect the diff before retrying.",
+        onRetry: () => {
+          appState.viewMode = "live";
+          appState.screen = "review";
+          renderApp();
+        },
+        onReset: () => {
+          appState.viewMode = "live";
+          appState.screen = "review";
+          renderApp();
+        },
+      })
+    );
+    return;
+  }
 
   if (appState.screen === "task") {
     main.appendChild(
@@ -182,7 +260,7 @@ function renderApp() {
         },
       })
     );
-  } else {
+  } else if (appState.screen === "result") {
     main.appendChild(
       renderResultScreen({
         result: appState.result,
@@ -195,6 +273,37 @@ function renderApp() {
           renderApp();
         },
         onViewHistory: () => {
+          appState.screen = "history";
+          renderApp();
+        },
+      })
+    );
+  } else {
+    main.appendChild(
+      renderHistoryScreen({
+        records: appState.history,
+        query: appState.historyQuery,
+        onQueryChange: (q) => {
+          appState.historyQuery = q;
+          renderApp();
+        },
+        onInspect: () => {
+          appState.screen = "review";
+          renderApp();
+        },
+        onUndo: (txId) => {
+          appState.history.unshift({
+            id: `tx-undo-${appState.history.length}`,
+            state: "PREVIEW",
+            workspace: appState.tx.workspace,
+            summary: `Inverse undo transaction for ${txId}`,
+            timestamp: "Just now",
+            canUndo: false,
+          });
+          appState.screen = "review";
+          renderApp();
+        },
+        onNewTask: () => {
           appState.screen = "task";
           renderApp();
         },
