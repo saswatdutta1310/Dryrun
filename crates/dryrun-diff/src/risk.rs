@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::secrets::detect_secret_in_line;
+use crate::text::LineChangeKind;
 use crate::tree::{FileContentChange, TreeChange, TreeDiff};
 use crate::xlsx::CellValue;
 
@@ -14,6 +16,8 @@ pub enum RiskKind {
     FormulasReplacedByValues,
     /// A file underwent a large rewrite.
     LargeRewrite,
+    /// A likely secret or credential was introduced.
+    LikelySecret,
 }
 
 /// A single risk warning tied to a specific file and reason.
@@ -127,6 +131,26 @@ pub fn detect_risk_flags_with_thresholds(
                             ),
                         });
                     }
+                    for hunk in &text.hunks {
+                        for line in &hunk.lines {
+                            if line.kind == LineChangeKind::Added
+                                && let Some(category) = detect_secret_in_line(&line.content)
+                            {
+                                let loc = line
+                                    .new_line
+                                    .map(|n| format!(" at line {n}"))
+                                    .unwrap_or_default();
+                                flags.push(RiskFlag {
+                                    kind: RiskKind::LikelySecret,
+                                    path: path.clone(),
+                                    reason: format!(
+                                        "Likely secret ({category}) added in '{}'{loc}.",
+                                        path.display()
+                                    ),
+                                });
+                            }
+                        }
+                    }
                 }
                 FileContentChange::Xlsx(xlsx) => {
                     let mut replaced_refs = Vec::new();
@@ -142,6 +166,21 @@ pub fn detect_risk_flags_with_thresholds(
                             });
                             if old_had_formula && new_is_static_value {
                                 replaced_refs.push(format!("{}!{}", sheet.name, cell.address));
+                            }
+                            if let Some(new_cell) = &cell.new
+                                && let CellValue::Text(text) = &new_cell.value
+                                && let Some(category) = detect_secret_in_line(text)
+                            {
+                                flags.push(RiskFlag {
+                                    kind: RiskKind::LikelySecret,
+                                    path: path.clone(),
+                                    reason: format!(
+                                        "Likely secret ({category}) in spreadsheet '{}' at {}!{}.",
+                                        path.display(),
+                                        sheet.name,
+                                        cell.address
+                                    ),
+                                });
                             }
                         }
                     }
@@ -333,5 +372,52 @@ mod tests {
                 && f.path == *"report.md"
                 && f.reason.contains("report.md")
         }));
+    }
+
+    #[test]
+    fn flags_likely_secrets_without_exposing_secret_values() {
+        let aws_secret = "AKIAIOSFODNN7EXAMPLE";
+        let gh_secret = "ghp_1234567890abcdef1234567890abcdef1234";
+        let api_secret = "super-secret-value-9876";
+        let priv_header = "-----BEGIN RSA PRIVATE KEY-----";
+
+        let old = BTreeMap::from([
+            (PathBuf::from("env.txt"), b"PORT=8080\n".as_slice()),
+            (
+                PathBuf::from("safe.txt"),
+                b"api_key = \"placeholder\"\n".as_slice(),
+            ),
+        ]);
+        let new_env = format!(
+            "PORT=8080\nAWS_KEY={aws_secret}\nGH_TOKEN={gh_secret}\napi_key = \"{api_secret}\"\n{priv_header}\n"
+        );
+        let new = BTreeMap::from([
+            (PathBuf::from("env.txt"), new_env.as_bytes()),
+            (
+                PathBuf::from("safe.txt"),
+                b"api_key = \"changeme\"\n".as_slice(),
+            ),
+        ]);
+
+        let diff = diff_trees(&old, &new);
+        let summary = crate::summarize_tree_diff(&diff);
+        let secret_flags: Vec<_> = summary
+            .risk_flags
+            .iter()
+            .filter(|f| f.kind == RiskKind::LikelySecret)
+            .collect();
+
+        assert_eq!(secret_flags.len(), 4);
+        let rendered = summary.to_string();
+        for secret in [aws_secret, gh_secret, api_secret, priv_header] {
+            assert!(
+                !rendered.contains(secret),
+                "summary must never expose secret value"
+            );
+        }
+        for flag in secret_flags {
+            assert_eq!(flag.path, PathBuf::from("env.txt"));
+            assert!(flag.reason.contains("env.txt"));
+        }
     }
 }
