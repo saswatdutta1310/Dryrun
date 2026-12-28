@@ -629,24 +629,15 @@ mod tests {
     use std::fs;
     use std::io::Cursor;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use tempfile::TempDir;
 
-    fn test_dirs(label: &str) -> std::io::Result<(PathBuf, PathBuf)> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let base = std::env::temp_dir().join(format!(
-            "dryrun_cli_{label}_{}_{}",
-            std::process::id(),
-            nanos
-        ));
-        let root = base.join("root");
-        let data = base.join("data");
-        let _ = fs::remove_dir_all(&base);
+    fn test_dirs(_label: &str) -> std::io::Result<(TempDir, PathBuf, PathBuf)> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        let data = dir.path().join("data");
         fs::create_dir_all(&root)?;
         fs::create_dir_all(&data)?;
-        Ok((root, data))
+        Ok((dir, root, data))
     }
 
     fn run(
@@ -667,7 +658,7 @@ mod tests {
 
     #[test]
     fn supports_full_transaction_lifecycle_and_selection() -> Result<(), CliError> {
-        let (root, data) = test_dirs("lifecycle").map_err(io_err)?;
+        let (_dir, root, data) = test_dirs("lifecycle").map_err(io_err)?;
         let mut engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)?;
 
         assert!(run(&["begin"], &mut engine, "")?.contains("tx-1"));
@@ -704,7 +695,7 @@ mod tests {
 
     #[test]
     fn resolves_conflicts_and_supports_rm_and_exclude() -> Result<(), CliError> {
-        let (root, data) = test_dirs("conflicts").map_err(io_err)?;
+        let (_dir, root, data) = test_dirs("conflicts").map_err(io_err)?;
         fs::write(root.join("keep.txt"), b"v1").map_err(io_err)?;
         fs::write(root.join("drop.txt"), b"v2").map_err(io_err)?;
 
@@ -794,7 +785,7 @@ mod tests {
             }
         }
 
-        let (root, data) = test_dirs("oneshot").map_err(io_err)?;
+        let (_dir, root, data) = test_dirs("oneshot").map_err(io_err)?;
         let mut engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)?;
 
         let provider = ScriptedProvider {

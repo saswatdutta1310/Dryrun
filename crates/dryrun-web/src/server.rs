@@ -259,40 +259,30 @@ fn error_response(status: StatusCode, msg: &'static str) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode, header};
     use dryrun_api::{RelPath, ShadowEngine};
     use dryrun_core::{StoreConfig, WorkspaceEngine};
+    use tempfile::TempDir;
     use tower::ServiceExt;
 
     use super::{WebState, build_router};
     use crate::auth::{STRICT_CSP, SessionToken};
 
-    fn test_dirs(label: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let base = std::env::temp_dir().join(format!(
-            "dryrun_web_{label}_{}_{}",
-            std::process::id(),
-            nanos
-        ));
-        let root = base.join("root");
-        let data = base.join("data");
-        let _ = fs::remove_dir_all(&base);
-        let _ = fs::create_dir_all(&root);
-        let _ = fs::create_dir_all(&data);
-        (base, root, data)
+    fn test_dirs(_label: &str) -> (TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let root = dir.path().join("root");
+        let data = dir.path().join("data");
+        let _ = std::fs::create_dir_all(&root);
+        let _ = std::fs::create_dir_all(&data);
+        (dir, root, data)
     }
 
-    fn test_state() -> (PathBuf, Arc<WebState>) {
-        let (base, root, data) = test_dirs("auth");
+    fn test_state() -> (TempDir, Arc<WebState>) {
+        let (dir, root, data) = test_dirs("auth");
         let engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)
             .unwrap_or_else(|e| panic!("open engine: {e}"));
         let state = Arc::new(WebState::new(
@@ -301,7 +291,7 @@ mod tests {
             root,
             engine,
         ));
-        (base, state)
+        (dir, state)
     }
 
     #[test]
@@ -313,7 +303,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn refuses_missing_or_wrong_token_and_bad_host_or_origin() {
-        let (base, state) = test_state();
+        let (_dir, state) = test_state();
         let app = build_router(state);
 
         // 1. Missing token on root -> 401
@@ -371,12 +361,11 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("oneshot: {e}"));
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn authenticates_valid_session_and_sets_strict_csp_and_cookie() {
-        let (base, state) = test_state();
+        let (_dir, state) = test_state();
         let app = build_router(state);
 
         let req = Request::builder()
@@ -403,12 +392,11 @@ mod tests {
             .unwrap_or("");
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("SameSite=Strict"));
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn engine_state_review_and_commit_flow() {
-        let (base, state) = test_state();
+        let (_dir, state) = test_state();
         let root = state.root.clone();
         {
             let mut eng = state.engine.lock().await;
@@ -458,7 +446,5 @@ mod tests {
             .unwrap_or_else(|e| panic!("oneshot commit: {e}"));
         assert_eq!(commit_resp.status(), StatusCode::OK);
         assert!(root.join("hello.txt").is_file());
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

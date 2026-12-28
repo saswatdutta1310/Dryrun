@@ -349,7 +349,6 @@ mod tests {
     #[test]
     fn review_view_renders_diffs_risks_and_handles_select_commit_rewind() {
         use std::fs;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
         use dryrun_agent::AgentOutcome;
         use dryrun_api::{RelPath, Selection, ShadowEngine, TxState};
@@ -358,17 +357,9 @@ mod tests {
 
         use super::build_review_card;
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let base = std::env::temp_dir().join(format!(
-            "dryrun_tui_review_{}_{}",
-            std::process::id(),
-            nanos
-        ));
-        let root = base.join("root");
-        let data = base.join("data");
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let root = dir.path().join("root");
+        let data = dir.path().join("data");
         let _ = fs::create_dir_all(&root);
         let _ = fs::create_dir_all(&data);
         let _ = fs::write(root.join("notes.txt"), b"hello\n");
@@ -431,7 +422,5 @@ mod tests {
         // 'r' triggers rewind and 'q' quits.
         assert_eq!(app.handle_key(key(KeyCode::Char('r'))), AppAction::Rewind);
         assert_eq!(app.handle_key(key(KeyCode::Char('q'))), AppAction::Quit);
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

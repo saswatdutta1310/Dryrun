@@ -3,7 +3,6 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use dryrun_api::RelPath;
 use dryrun_core::lock::acquire_locks;
@@ -11,23 +10,15 @@ use dryrun_core::shadow::WorkspaceEngine;
 use dryrun_core::{RootJail, StoreConfig};
 use dryrun_testkit::{FolderSnapshot, generate_messy_folder};
 use dryrun_tui::{CliError, OutputConfig, run_with_io};
+use tempfile::TempDir;
 
-fn e2e_dirs(label: &str) -> std::io::Result<(PathBuf, PathBuf)> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let base = std::env::temp_dir().join(format!(
-        "dryrun_e2e_{label}_{}_{}",
-        std::process::id(),
-        nanos
-    ));
-    let root = base.join("workspace");
-    let data = base.join("data");
-    let _ = fs::remove_dir_all(&base);
+fn e2e_dirs(_label: &str) -> std::io::Result<(TempDir, PathBuf, PathBuf)> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("workspace");
+    let data = dir.path().join("data");
     fs::create_dir_all(&root)?;
     fs::create_dir_all(&data)?;
-    Ok((root, data))
+    Ok((dir, root, data))
 }
 
 fn exec(args: &[&str], engine: &mut WorkspaceEngine, stdin_data: &str) -> Result<String, CliError> {
@@ -45,7 +36,8 @@ fn exec(args: &[&str], engine: &mut WorkspaceEngine, stdin_data: &str) -> Result
 #[test]
 fn preview_leaves_messy_folder_untouched_and_partial_commit_applies_selection()
 -> Result<(), CliError> {
-    let (root, data) = e2e_dirs("preview_partial").map_err(|e| CliError::new(e.to_string(), ""))?;
+    let (_dir, root, data) =
+        e2e_dirs("preview_partial").map_err(|e| CliError::new(e.to_string(), ""))?;
     generate_messy_folder(&root).map_err(|e| CliError::new(e.to_string(), ""))?;
 
     let before_snap =
@@ -94,7 +86,7 @@ fn preview_leaves_messy_folder_untouched_and_partial_commit_applies_selection()
 
 #[test]
 fn locked_file_blocks_commit_cleanly() -> Result<(), CliError> {
-    let (root, data) = e2e_dirs("locked").map_err(|e| CliError::new(e.to_string(), ""))?;
+    let (_dir, root, data) = e2e_dirs("locked").map_err(|e| CliError::new(e.to_string(), ""))?;
     generate_messy_folder(&root).map_err(|e| CliError::new(e.to_string(), ""))?;
 
     let mut engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)?;
@@ -121,7 +113,8 @@ fn locked_file_blocks_commit_cleanly() -> Result<(), CliError> {
 
 #[test]
 fn outside_edit_triggers_conflict_and_resolution() -> Result<(), CliError> {
-    let (root, data) = e2e_dirs("outside_edit").map_err(|e| CliError::new(e.to_string(), ""))?;
+    let (_dir, root, data) =
+        e2e_dirs("outside_edit").map_err(|e| CliError::new(e.to_string(), ""))?;
     generate_messy_folder(&root).map_err(|e| CliError::new(e.to_string(), ""))?;
 
     let mut engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)?;
@@ -153,7 +146,8 @@ fn outside_edit_triggers_conflict_and_resolution() -> Result<(), CliError> {
 
 #[test]
 fn undo_restores_byte_for_byte_identical_messy_folder() -> Result<(), CliError> {
-    let (root, data) = e2e_dirs("undo_bytes").map_err(|e| CliError::new(e.to_string(), ""))?;
+    let (_dir, root, data) =
+        e2e_dirs("undo_bytes").map_err(|e| CliError::new(e.to_string(), ""))?;
     generate_messy_folder(&root).map_err(|e| CliError::new(e.to_string(), ""))?;
 
     let before_snap =

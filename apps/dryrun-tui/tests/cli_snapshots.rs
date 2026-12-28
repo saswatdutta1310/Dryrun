@@ -3,29 +3,20 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use dryrun_api::ShadowEngine;
 use dryrun_core::StoreConfig;
 use dryrun_core::shadow::WorkspaceEngine;
 use dryrun_tui::{CliError, OutputConfig, run_with_io};
+use tempfile::TempDir;
 
-fn test_dirs(label: &str) -> (PathBuf, PathBuf) {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let base = std::env::temp_dir().join(format!(
-        "dryrun_snap_{label}_{}_{}",
-        std::process::id(),
-        nanos
-    ));
-    let root = base.join("root");
-    let data = base.join("data");
-    let _ = fs::remove_dir_all(&base);
+fn test_dirs(_label: &str) -> (TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let root = dir.path().join("root");
+    let data = dir.path().join("data");
     let _ = fs::create_dir_all(&root);
     let _ = fs::create_dir_all(&data);
-    (root, data)
+    (dir, root, data)
 }
 
 fn exec(
@@ -43,7 +34,7 @@ fn exec(
 
 #[test]
 fn snapshots_text_workflow_and_review_card() -> Result<(), CliError> {
-    let (root, data) = test_dirs("text_wf");
+    let (_dir, root, data) = test_dirs("text_wf");
     let _ = fs::write(root.join("notes.txt"), b"line1\n");
     let _ = fs::write(root.join("drop.txt"), b"old");
     let _ = fs::write(root.join("old_name.txt"), b"same");
@@ -132,7 +123,7 @@ Document Diffs:
 
 #[test]
 fn snapshots_json_outputs_and_actionable_errors() -> Result<(), CliError> {
-    let (root, data) = test_dirs("json_wf");
+    let (_dir, root, data) = test_dirs("json_wf");
     let mut engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)?;
     let cfg = OutputConfig {
         json: true,

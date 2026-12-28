@@ -600,29 +600,20 @@ mod tests {
     use dryrun_core::StoreConfig;
     use dryrun_core::shadow::WorkspaceEngine;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use tempfile::TempDir;
 
-    fn test_dirs(label: &str) -> (PathBuf, PathBuf) {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let base = std::env::temp_dir().join(format!(
-            "dryrun_render_{label}_{}_{}",
-            std::process::id(),
-            nanos
-        ));
-        let root = base.join("root");
-        let data = base.join("data");
-        let _ = fs::remove_dir_all(&base);
+    fn test_dirs(_label: &str) -> (TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let root = dir.path().join("root");
+        let data = dir.path().join("data");
         let _ = fs::create_dir_all(&root);
         let _ = fs::create_dir_all(&data);
-        (root, data)
+        (dir, root, data)
     }
 
     #[test]
     fn review_card_renders_summary_then_risk_flags_then_grouped_actions() -> Result<(), Error> {
-        let (root, data) = test_dirs("card");
+        let (_dir, root, data) = test_dirs("card");
         let _ = fs::write(root.join("notes.txt"), b"line1\n");
         let _ = fs::write(root.join("old.txt"), b"remove me");
         let _ = fs::write(root.join("move.txt"), b"same");
@@ -665,7 +656,7 @@ mod tests {
 
     #[test]
     fn json_and_no_color_modes_behave_correctly() -> Result<(), Error> {
-        let (root, data) = test_dirs("modes");
+        let (_dir, root, data) = test_dirs("modes");
         let mut engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)?;
         let tx = engine.begin()?;
         engine.write(tx, &RelPath::new("a.txt")?, b"hello")?;
