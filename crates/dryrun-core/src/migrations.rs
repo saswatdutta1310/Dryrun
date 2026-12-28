@@ -85,6 +85,29 @@ ALTER TABLE manifest ADD COLUMN xxh3_128 BLOB;
 ALTER TABLE manifest ADD COLUMN is_sampled INTEGER NOT NULL DEFAULT 0;
 "#,
     },
+    Migration {
+        version: 3,
+        sql: r#"
+ALTER TABLE transactions ADD COLUMN head_checkpoint_id INTEGER REFERENCES checkpoints(id);
+ALTER TABLE checkpoints ADD COLUMN parent_id INTEGER REFERENCES checkpoints(id);
+
+CREATE TABLE IF NOT EXISTS base_blobs (
+    tx_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    blob_hash BLOB,
+    PRIMARY KEY (tx_id, rel_path)
+);
+
+CREATE TABLE IF NOT EXISTS conflicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tx_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    detected_at INTEGER NOT NULL,
+    UNIQUE(tx_id, rel_path)
+);
+"#,
+    },
 ];
 
 pub(crate) fn apply(conn: &mut Connection) -> Result<(), Error> {

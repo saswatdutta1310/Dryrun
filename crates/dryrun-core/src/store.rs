@@ -46,8 +46,8 @@ impl StoreConfig {
 
 /// SQLite-backed persistence store for dryrun transactions and metadata.
 pub struct Store {
-    conn: Connection,
-    data_dir: PathBuf,
+    pub(crate) conn: Connection,
+    pub(crate) data_dir: PathBuf,
 }
 
 impl Store {
@@ -705,7 +705,7 @@ mod tests {
             .connection()
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap_or_else(|e| panic!("count migrations: {e}"));
-        assert_eq!(count, 2);
+        assert_eq!(count, 3);
     }
 
     #[test]

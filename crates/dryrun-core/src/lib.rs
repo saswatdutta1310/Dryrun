@@ -4,6 +4,7 @@ pub mod jail;
 pub mod manifest;
 mod migrations;
 pub mod policy;
+pub mod shadow;
 pub mod state;
 pub mod store;
 

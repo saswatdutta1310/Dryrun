@@ -1,0 +1,944 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use dryrun_api::{Change, Conflict, ConflictKind, Error, ReadView, RelPath, TxId, TxState};
+use rusqlite::{Connection, OptionalExtension, params};
+use xxhash_rust::xxh3::xxh3_128;
+
+use crate::blob::{BlobHash, BlobStore};
+use crate::jail::RootJail;
+use crate::manifest::EntryKind;
+use crate::store::{Store, unix_timestamp_secs};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShadowEntry {
+    Overlay(BlobHash),
+    Whiteout,
+    Untouched,
+}
+
+impl Store {
+    /// Begins a transaction at `root`, scans its manifest, and transitions it to `RUNNING`.
+    pub fn begin_at(&mut self, root: &Path) -> Result<TxId, Error> {
+        let tx = self.create_transaction(root)?;
+        self.scan_manifest(tx, root)?;
+        self.transition(tx, TxState::Running)?;
+        Ok(tx)
+    }
+
+    /// Reads `path` from either the original merge base or the shadow workspace.
+    pub fn read(&self, tx: TxId, path: &RelPath, view: ReadView) -> Result<Vec<u8>, Error> {
+        let root = self.tx_root(tx)?;
+        let jail = RootJail::new(&root)?;
+        let abs_path = jail.resolve(path)?;
+        let blobs = BlobStore::new(&self.data_dir)?;
+
+        match view {
+            ReadView::Original => self.read_original(tx, path, &abs_path, &blobs),
+            ReadView::Shadow => {
+                let head = self.head_checkpoint_raw(tx)?;
+                let ancestors = ancestor_checkpoints(&self.conn, head)?;
+                match effective_shadow_entry(&self.conn, tx, &ancestors, path)? {
+                    ShadowEntry::Overlay(hash) => blobs.get(&hash),
+                    ShadowEntry::Whiteout => Err(Error::PathNotFound { path: path.clone() }),
+                    ShadowEntry::Untouched => self.read_original(tx, path, &abs_path, &blobs),
+                }
+            }
+        }
+    }
+
+    /// Writes `contents` to `path` in the shadow workspace, appending a checkpoint.
+    pub fn write(&mut self, tx: TxId, path: &RelPath, contents: &[u8]) -> Result<(), Error> {
+        self.ensure_writable_state(tx)?;
+        let root = self.tx_root(tx)?;
+        let jail = RootJail::new(&root)?;
+        let abs_path = jail.resolve(path)?;
+        let blobs = BlobStore::new(&self.data_dir)?;
+
+        self.capture_base_on_first_touch(tx, path, &abs_path, &blobs)?;
+
+        let new_hash = blobs.put_bytes(contents)?;
+        let now = unix_timestamp_secs()?;
+        let raw_tx = raw_tx_id(tx)?;
+
+        let db_tx = self.conn.transaction().map_err(|e| Error::Engine {
+            path: Some(path.clone()),
+            message: format!("failed to begin write transaction: {e}"),
+        })?;
+
+        let cp_id = append_checkpoint_row(&db_tx, raw_tx, None, now)?;
+        db_tx
+            .execute(
+                "INSERT INTO overlay (tx_id, checkpoint_id, rel_path, blob_hash, content, mode, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5)",
+                params![raw_tx, cp_id, path.as_str(), new_hash.as_bytes().as_slice(), now],
+            )
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to record overlay write for `{path}`: {e}"),
+            })?;
+
+        set_head_checkpoint(&db_tx, raw_tx, cp_id, now)?;
+        db_tx.commit().map_err(|e| Error::Engine {
+            path: Some(path.clone()),
+            message: format!("failed to commit shadow write for `{path}`: {e}"),
+        })?;
+
+        Ok(())
+    }
+
+    /// Marks `path` as deleted via a whiteout in the shadow workspace, appending a checkpoint.
+    pub fn delete(&mut self, tx: TxId, path: &RelPath) -> Result<(), Error> {
+        self.ensure_writable_state(tx)?;
+        let root = self.tx_root(tx)?;
+        let jail = RootJail::new(&root)?;
+        let abs_path = jail.resolve(path)?;
+        let blobs = BlobStore::new(&self.data_dir)?;
+
+        if !self.exists_in_shadow(tx, path, &abs_path)? {
+            return Err(Error::PathNotFound { path: path.clone() });
+        }
+
+        self.capture_base_on_first_touch(tx, path, &abs_path, &blobs)?;
+
+        let now = unix_timestamp_secs()?;
+        let raw_tx = raw_tx_id(tx)?;
+
+        let db_tx = self.conn.transaction().map_err(|e| Error::Engine {
+            path: Some(path.clone()),
+            message: format!("failed to begin delete transaction: {e}"),
+        })?;
+
+        let cp_id = append_checkpoint_row(&db_tx, raw_tx, None, now)?;
+        db_tx
+            .execute(
+                "INSERT INTO whiteouts (tx_id, checkpoint_id, rel_path, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![raw_tx, cp_id, path.as_str(), now],
+            )
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to record whiteout for `{path}`: {e}"),
+            })?;
+
+        set_head_checkpoint(&db_tx, raw_tx, cp_id, now)?;
+        db_tx.commit().map_err(|e| Error::Engine {
+            path: Some(path.clone()),
+            message: format!("failed to commit shadow delete for `{path}`: {e}"),
+        })?;
+
+        Ok(())
+    }
+
+    /// Renames `from` to `to` in the shadow workspace, appending a checkpoint.
+    pub fn rename(&mut self, tx: TxId, from: &RelPath, to: &RelPath) -> Result<(), Error> {
+        self.ensure_writable_state(tx)?;
+        if from == to {
+            return Ok(());
+        }
+
+        let root = self.tx_root(tx)?;
+        let jail = RootJail::new(&root)?;
+        let abs_from = jail.resolve(from)?;
+        let abs_to = jail.resolve(to)?;
+        let blobs = BlobStore::new(&self.data_dir)?;
+
+        let data = self.read(tx, from, ReadView::Shadow)?;
+        self.capture_base_on_first_touch(tx, from, &abs_from, &blobs)?;
+        self.capture_base_on_first_touch(tx, to, &abs_to, &blobs)?;
+
+        let blob_hash = blobs.put_bytes(&data)?;
+        let now = unix_timestamp_secs()?;
+        let raw_tx = raw_tx_id(tx)?;
+
+        let db_tx = self.conn.transaction().map_err(|e| Error::Engine {
+            path: Some(to.clone()),
+            message: format!("failed to begin rename transaction: {e}"),
+        })?;
+
+        let cp_id = append_checkpoint_row(&db_tx, raw_tx, None, now)?;
+        db_tx
+            .execute(
+                "INSERT INTO whiteouts (tx_id, checkpoint_id, rel_path, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![raw_tx, cp_id, from.as_str(), now],
+            )
+            .map_err(|e| Error::Engine {
+                path: Some(from.clone()),
+                message: format!("failed to record rename whiteout for `{from}`: {e}"),
+            })?;
+
+        db_tx
+            .execute(
+                "INSERT INTO overlay (tx_id, checkpoint_id, rel_path, blob_hash, content, mode, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5)",
+                params![raw_tx, cp_id, to.as_str(), blob_hash.as_bytes().as_slice(), now],
+            )
+            .map_err(|e| Error::Engine {
+                path: Some(to.clone()),
+                message: format!("failed to record rename overlay for `{to}`: {e}"),
+            })?;
+
+        set_head_checkpoint(&db_tx, raw_tx, cp_id, now)?;
+        db_tx.commit().map_err(|e| Error::Engine {
+            path: Some(to.clone()),
+            message: format!("failed to commit shadow rename `{from}` -> `{to}`: {e}"),
+        })?;
+
+        Ok(())
+    }
+
+    /// Computes all effective shadow changes at the current head checkpoint.
+    pub fn changes(&self, tx: TxId) -> Result<Vec<Change>, Error> {
+        let head = self.head_checkpoint_raw(tx)?;
+        let ancestors = ancestor_checkpoints(&self.conn, head)?;
+        let raw_tx = raw_tx_id(tx)?;
+
+        let manifest_hashes = self.manifest_file_hashes(raw_tx)?;
+        let touched = collect_touched_paths(&self.conn, raw_tx, &ancestors)?;
+
+        let mut deleted: Vec<(RelPath, Option<[u8; 16]>)> = Vec::new();
+        let mut added: Vec<(RelPath, [u8; 16])> = Vec::new();
+        let mut modified: Vec<RelPath> = Vec::new();
+
+        for (rel, state) in touched {
+            match state {
+                ShadowEntry::Overlay(hash) => {
+                    if manifest_hashes.contains_key(&rel) {
+                        modified.push(rel);
+                    } else {
+                        added.push((rel, *hash.as_bytes()));
+                    }
+                }
+                ShadowEntry::Whiteout => {
+                    if let Some(base_hash) = manifest_hashes.get(&rel) {
+                        deleted.push((rel, *base_hash));
+                    }
+                }
+                ShadowEntry::Untouched => {}
+            }
+        }
+
+        let mut result = Vec::new();
+        let mut matched_added = vec![false; added.len()];
+
+        for (del_path, del_hash) in deleted {
+            let mut paired = false;
+            if let Some(expected_hash) = del_hash {
+                for (idx, (add_path, add_hash)) in added.iter().enumerate() {
+                    if !matched_added[idx] && *add_hash == expected_hash {
+                        matched_added[idx] = true;
+                        result.push(Change::Renamed {
+                            from: del_path.clone(),
+                            to: add_path.clone(),
+                        });
+                        paired = true;
+                        break;
+                    }
+                }
+            }
+            if !paired {
+                result.push(Change::Deleted { path: del_path });
+            }
+        }
+
+        for (idx, (add_path, _)) in added.into_iter().enumerate() {
+            if !matched_added[idx] {
+                result.push(Change::Added { path: add_path });
+            }
+        }
+
+        for mod_path in modified {
+            result.push(Change::Modified { path: mod_path });
+        }
+
+        result.sort_by(|a, b| a.path().cmp(b.path()));
+        Ok(result)
+    }
+
+    /// Rolls back transaction `tx` without modifying the real folder.
+    pub fn rollback(&mut self, tx: TxId) -> Result<(), Error> {
+        self.transition(tx, TxState::RolledBack)?;
+        Ok(())
+    }
+
+    /// Returns all conflicts recorded for transaction `tx`.
+    pub fn conflicts(&self, tx: TxId) -> Result<Vec<Conflict>, Error> {
+        self.transaction_state(tx)?;
+        let raw_tx = raw_tx_id(tx)?;
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rel_path, kind FROM conflicts WHERE tx_id = ?1 ORDER BY id ASC")
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to prepare conflicts query for {tx}: {e}"),
+            })?;
+
+        let rows = stmt
+            .query_map([raw_tx], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to query conflicts for {tx}: {e}"),
+            })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let (rel_raw, kind_raw) = r.map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to read conflict row: {e}"),
+            })?;
+            let path = RelPath::new(rel_raw)?;
+            let kind = parse_conflict_kind(&kind_raw)?;
+            out.push(Conflict { path, kind });
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn tx_root(&self, tx: TxId) -> Result<PathBuf, Error> {
+        let raw_tx = raw_tx_id(tx)?;
+        let root_str: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT root FROM transactions WHERE id = ?1",
+                [raw_tx],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to query root for {tx}: {e}"),
+            })?;
+
+        match root_str {
+            Some(s) => Ok(PathBuf::from(s)),
+            None => Err(Error::TxNotFound(tx)),
+        }
+    }
+
+    pub(crate) fn head_checkpoint_raw(&self, tx: TxId) -> Result<Option<i64>, Error> {
+        let raw_tx = raw_tx_id(tx)?;
+        let head: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT head_checkpoint_id FROM transactions WHERE id = ?1",
+                [raw_tx],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to query head checkpoint for {tx}: {e}"),
+            })?;
+
+        head.ok_or(Error::TxNotFound(tx))
+    }
+
+    fn ensure_writable_state(&self, tx: TxId) -> Result<(), Error> {
+        let state = self.transaction_state(tx)?;
+        if matches!(state, TxState::Running | TxState::Preview) {
+            return Ok(());
+        }
+        Err(Error::InvalidState {
+            id: tx,
+            state,
+            expected: "RUNNING or PREVIEW",
+        })
+    }
+
+    fn read_original(
+        &self,
+        tx: TxId,
+        path: &RelPath,
+        abs_path: &Path,
+        blobs: &BlobStore,
+    ) -> Result<Vec<u8>, Error> {
+        let raw_tx = raw_tx_id(tx)?;
+        let base_row: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT blob_hash FROM base_blobs WHERE tx_id = ?1 AND rel_path = ?2",
+                params![raw_tx, path.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to query base blob for `{path}`: {e}"),
+            })?;
+
+        if let Some(maybe_hash) = base_row {
+            return match maybe_hash {
+                Some(bytes) => {
+                    let hash = parse_blob_hash(&bytes, path)?;
+                    blobs.get(&hash)
+                }
+                None => Err(Error::PathNotFound { path: path.clone() }),
+            };
+        }
+
+        if abs_path.is_file() {
+            return fs::read(abs_path).map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to read `{path}`: {e}"),
+            });
+        }
+
+        Err(Error::PathNotFound { path: path.clone() })
+    }
+
+    fn exists_in_shadow(&self, tx: TxId, path: &RelPath, abs_path: &Path) -> Result<bool, Error> {
+        let head = self.head_checkpoint_raw(tx)?;
+        let ancestors = ancestor_checkpoints(&self.conn, head)?;
+        match effective_shadow_entry(&self.conn, tx, &ancestors, path)? {
+            ShadowEntry::Overlay(_) => Ok(true),
+            ShadowEntry::Whiteout => Ok(false),
+            ShadowEntry::Untouched => {
+                let raw_tx = raw_tx_id(tx)?;
+                let base_row: Option<Option<Vec<u8>>> = self
+                    .conn
+                    .query_row(
+                        "SELECT blob_hash FROM base_blobs WHERE tx_id = ?1 AND rel_path = ?2",
+                        params![raw_tx, path.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| Error::Engine {
+                        path: Some(path.clone()),
+                        message: format!("failed to query base blob for `{path}`: {e}"),
+                    })?;
+
+                match base_row {
+                    Some(maybe_hash) => Ok(maybe_hash.is_some()),
+                    None => Ok(abs_path.is_file()),
+                }
+            }
+        }
+    }
+
+    fn capture_base_on_first_touch(
+        &mut self,
+        tx: TxId,
+        path: &RelPath,
+        abs_path: &Path,
+        blobs: &BlobStore,
+    ) -> Result<(), Error> {
+        let raw_tx = raw_tx_id(tx)?;
+        let already_captured: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM base_blobs WHERE tx_id = ?1 AND rel_path = ?2)",
+                params![raw_tx, path.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to check base_blobs for `{path}`: {e}"),
+            })?;
+
+        if already_captured {
+            return Ok(());
+        }
+
+        struct ManifestRow {
+            kind_str: String,
+            expected_size: Option<i64>,
+            expected_hash: Option<Vec<u8>>,
+            is_sampled: i64,
+        }
+
+        let manifest_row: Option<ManifestRow> = self
+            .conn
+            .query_row(
+                "SELECT entry_kind, size, xxh3_128, is_sampled
+                 FROM manifest
+                 WHERE tx_id = ?1 AND rel_path = ?2",
+                params![raw_tx, path.as_str()],
+                |row| {
+                    Ok(ManifestRow {
+                        kind_str: row.get(0)?,
+                        expected_size: row.get(1)?,
+                        expected_hash: row.get(2)?,
+                        is_sampled: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to query manifest for `{path}`: {e}"),
+            })?;
+
+        let base_hash: Option<BlobHash> = match manifest_row {
+            Some(ManifestRow {
+                kind_str,
+                expected_size,
+                expected_hash,
+                is_sampled,
+            }) => {
+                let kind = EntryKind::parse(&kind_str)?;
+                if kind != EntryKind::File {
+                    self.record_conflict(tx, path, ConflictKind::TypeMismatch)?;
+                    return Err(Error::Conflict { path: path.clone() });
+                }
+
+                match fs::symlink_metadata(abs_path) {
+                    Ok(meta) => {
+                        if !meta.is_file() {
+                            self.record_conflict(tx, path, ConflictKind::TypeMismatch)?;
+                            return Err(Error::Conflict { path: path.clone() });
+                        }
+                        let actual_size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+                        if expected_size != Some(actual_size) {
+                            self.record_conflict(tx, path, ConflictKind::ModifiedOnBoth)?;
+                            return Err(Error::Conflict { path: path.clone() });
+                        }
+                        if is_sampled == 0
+                            && let Some(exp_bytes) = expected_hash
+                        {
+                            let actual_bytes = fs::read(abs_path).map_err(|e| Error::Engine {
+                                path: Some(path.clone()),
+                                message: format!("failed to read `{path}`: {e}"),
+                            })?;
+                            let actual_hash = xxh3_128(&actual_bytes).to_le_bytes();
+                            if exp_bytes.as_slice() != actual_hash.as_slice() {
+                                self.record_conflict(tx, path, ConflictKind::ModifiedOnBoth)?;
+                                return Err(Error::Conflict { path: path.clone() });
+                            }
+                        }
+                        Some(blobs.put_file(abs_path)?)
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        self.record_conflict(
+                            tx,
+                            path,
+                            ConflictKind::DeletedOnHostModifiedInShadow,
+                        )?;
+                        return Err(Error::Conflict { path: path.clone() });
+                    }
+                    Err(e) => {
+                        return Err(Error::Engine {
+                            path: Some(path.clone()),
+                            message: format!("failed to stat `{path}`: {e}"),
+                        });
+                    }
+                }
+            }
+            None => match fs::symlink_metadata(abs_path) {
+                Ok(_) => {
+                    self.record_conflict(tx, path, ConflictKind::AddedOnBoth)?;
+                    return Err(Error::Conflict { path: path.clone() });
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(Error::Engine {
+                        path: Some(path.clone()),
+                        message: format!("failed to stat `{path}`: {e}"),
+                    });
+                }
+            },
+        };
+
+        let hash_bytes = base_hash.as_ref().map(|h| h.as_bytes().as_slice());
+        self.conn
+            .execute(
+                "INSERT INTO base_blobs (tx_id, rel_path, blob_hash) VALUES (?1, ?2, ?3)",
+                params![raw_tx, path.as_str(), hash_bytes],
+            )
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to save base blob for `{path}`: {e}"),
+            })?;
+
+        Ok(())
+    }
+
+    fn record_conflict(&self, tx: TxId, path: &RelPath, kind: ConflictKind) -> Result<(), Error> {
+        let raw_tx = raw_tx_id(tx)?;
+        let now = unix_timestamp_secs()?;
+        self.conn
+            .execute(
+                "INSERT INTO conflicts (tx_id, rel_path, kind, detected_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(tx_id, rel_path) DO UPDATE SET kind = excluded.kind, detected_at = excluded.detected_at",
+                params![raw_tx, path.as_str(), conflict_kind_to_str(kind), now],
+            )
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to record conflict for `{path}`: {e}"),
+            })?;
+        Ok(())
+    }
+
+    fn manifest_file_hashes(
+        &self,
+        raw_tx: i64,
+    ) -> Result<BTreeMap<RelPath, Option<[u8; 16]>>, Error> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rel_path, entry_kind, xxh3_128 FROM manifest WHERE tx_id = ?1")
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to query manifest hashes: {e}"),
+            })?;
+
+        let rows = stmt
+            .query_map([raw_tx], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            })
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to iterate manifest hashes: {e}"),
+            })?;
+
+        let mut map = BTreeMap::new();
+        for r in rows {
+            let (rel_raw, kind_raw, hash_raw) = r.map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to read manifest row: {e}"),
+            })?;
+            if EntryKind::parse(&kind_raw)? != EntryKind::File {
+                continue;
+            }
+            let rel = RelPath::new(rel_raw)?;
+            let hash = hash_raw.and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok());
+            map.insert(rel, hash);
+        }
+        Ok(map)
+    }
+}
+
+pub(crate) fn raw_tx_id(tx: TxId) -> Result<i64, Error> {
+    i64::try_from(tx.as_u64()).map_err(|_| Error::TxNotFound(tx))
+}
+
+pub(crate) fn append_checkpoint_row(
+    conn: &Connection,
+    raw_tx: i64,
+    label: Option<&str>,
+    now: i64,
+) -> Result<i64, Error> {
+    let parent_id: Option<i64> = conn
+        .query_row(
+            "SELECT head_checkpoint_id FROM transactions WHERE id = ?1",
+            [raw_tx],
+            |row| row.get(0),
+        )
+        .map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to read head checkpoint: {e}"),
+        })?;
+
+    let next_seq: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM checkpoints WHERE tx_id = ?1",
+            [raw_tx],
+            |row| row.get(0),
+        )
+        .map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to compute checkpoint sequence: {e}"),
+        })?;
+
+    conn.execute(
+        "INSERT INTO checkpoints (tx_id, seq, label, created_at, parent_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![raw_tx, next_seq, label, now, parent_id],
+    )
+    .map_err(|e| Error::Engine {
+        path: None,
+        message: format!("failed to insert checkpoint: {e}"),
+    })?;
+
+    Ok(conn.last_insert_rowid())
+}
+
+pub(crate) fn set_head_checkpoint(
+    conn: &Connection,
+    raw_tx: i64,
+    cp_id: i64,
+    now: i64,
+) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE transactions SET head_checkpoint_id = ?1, updated_at = ?2 WHERE id = ?3",
+        params![cp_id, now, raw_tx],
+    )
+    .map_err(|e| Error::Engine {
+        path: None,
+        message: format!("failed to update head checkpoint: {e}"),
+    })?;
+    Ok(())
+}
+
+fn ancestor_checkpoints(conn: &Connection, head: Option<i64>) -> Result<Vec<i64>, Error> {
+    let mut chain = Vec::new();
+    let mut cur = head;
+    while let Some(cp_id) = cur {
+        chain.push(cp_id);
+        cur = conn
+            .query_row(
+                "SELECT parent_id FROM checkpoints WHERE id = ?1",
+                [cp_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to walk checkpoint parent for {cp_id}: {e}"),
+            })?;
+    }
+    Ok(chain)
+}
+
+fn effective_shadow_entry(
+    conn: &Connection,
+    tx: TxId,
+    ancestors: &[i64],
+    path: &RelPath,
+) -> Result<ShadowEntry, Error> {
+    let raw_tx = raw_tx_id(tx)?;
+    for &cp_id in ancestors {
+        let overlay_blob: Option<Option<Vec<u8>>> = conn
+            .query_row(
+                "SELECT blob_hash FROM overlay WHERE tx_id = ?1 AND checkpoint_id = ?2 AND rel_path = ?3",
+                params![raw_tx, cp_id, path.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to query overlay for `{path}`: {e}"),
+            })?;
+
+        if let Some(Some(bytes)) = overlay_blob {
+            return Ok(ShadowEntry::Overlay(parse_blob_hash(&bytes, path)?));
+        }
+
+        let is_whiteout: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM whiteouts WHERE tx_id = ?1 AND checkpoint_id = ?2 AND rel_path = ?3)",
+                params![raw_tx, cp_id, path.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to query whiteouts for `{path}`: {e}"),
+            })?;
+
+        if is_whiteout {
+            return Ok(ShadowEntry::Whiteout);
+        }
+    }
+
+    Ok(ShadowEntry::Untouched)
+}
+
+fn collect_touched_paths(
+    conn: &Connection,
+    raw_tx: i64,
+    ancestors: &[i64],
+) -> Result<BTreeMap<RelPath, ShadowEntry>, Error> {
+    let mut paths = BTreeSet::new();
+
+    for &cp_id in ancestors {
+        {
+            let mut stmt = conn
+                .prepare("SELECT rel_path FROM overlay WHERE tx_id = ?1 AND checkpoint_id = ?2")
+                .map_err(|e| Error::Engine {
+                    path: None,
+                    message: format!("failed to list overlay paths: {e}"),
+                })?;
+            let rows = stmt
+                .query_map(params![raw_tx, cp_id], |row| row.get::<_, String>(0))
+                .map_err(|e| Error::Engine {
+                    path: None,
+                    message: format!("failed to iterate overlay paths: {e}"),
+                })?;
+            for r in rows {
+                let s = r.map_err(|e| Error::Engine {
+                    path: None,
+                    message: format!("failed to read overlay path: {e}"),
+                })?;
+                paths.insert(RelPath::new(s)?);
+            }
+        }
+        {
+            let mut stmt = conn
+                .prepare("SELECT rel_path FROM whiteouts WHERE tx_id = ?1 AND checkpoint_id = ?2")
+                .map_err(|e| Error::Engine {
+                    path: None,
+                    message: format!("failed to list whiteout paths: {e}"),
+                })?;
+            let rows = stmt
+                .query_map(params![raw_tx, cp_id], |row| row.get::<_, String>(0))
+                .map_err(|e| Error::Engine {
+                    path: None,
+                    message: format!("failed to iterate whiteout paths: {e}"),
+                })?;
+            for r in rows {
+                let s = r.map_err(|e| Error::Engine {
+                    path: None,
+                    message: format!("failed to read whiteout path: {e}"),
+                })?;
+                paths.insert(RelPath::new(s)?);
+            }
+        }
+    }
+
+    let tx_id = TxId::new(u64::try_from(raw_tx).unwrap_or(0));
+    let mut map = BTreeMap::new();
+    for path in paths {
+        let entry = effective_shadow_entry(conn, tx_id, ancestors, &path)?;
+        map.insert(path, entry);
+    }
+    Ok(map)
+}
+
+fn parse_blob_hash(bytes: &[u8], path: &RelPath) -> Result<BlobHash, Error> {
+    let arr = <[u8; 16]>::try_from(bytes).map_err(|_| Error::Engine {
+        path: Some(path.clone()),
+        message: format!("corrupt blob hash length for `{path}`"),
+    })?;
+    Ok(BlobHash::from_bytes(arr))
+}
+
+fn conflict_kind_to_str(kind: ConflictKind) -> &'static str {
+    match kind {
+        ConflictKind::ModifiedOnBoth => "modified_on_both",
+        ConflictKind::DeletedOnHostModifiedInShadow => "deleted_on_host_modified_in_shadow",
+        ConflictKind::ModifiedOnHostDeletedInShadow => "modified_on_host_deleted_in_shadow",
+        ConflictKind::AddedOnBoth => "added_on_both",
+        ConflictKind::TypeMismatch => "type_mismatch",
+    }
+}
+
+fn parse_conflict_kind(raw: &str) -> Result<ConflictKind, Error> {
+    match raw {
+        "modified_on_both" => Ok(ConflictKind::ModifiedOnBoth),
+        "deleted_on_host_modified_in_shadow" => Ok(ConflictKind::DeletedOnHostModifiedInShadow),
+        "modified_on_host_deleted_in_shadow" => Ok(ConflictKind::ModifiedOnHostDeletedInShadow),
+        "added_on_both" => Ok(ConflictKind::AddedOnBoth),
+        "type_mismatch" => Ok(ConflictKind::TypeMismatch),
+        other => Err(Error::Engine {
+            path: None,
+            message: format!("unknown conflict kind `{other}`"),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::store::{Store, StoreConfig};
+    use dryrun_api::{Change, ConflictKind, Error, ReadView, RelPath, TxState};
+    use tempfile::TempDir;
+
+    fn rel(raw: &str) -> RelPath {
+        RelPath::new(raw).unwrap_or_else(|e| panic!("valid rel `{raw}`: {e}"))
+    }
+
+    #[test]
+    fn writes_reads_deletes_renames_and_tracks_changes_with_merge_base() {
+        let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        std::fs::write(workspace.path().join("a.txt"), b"original a")
+            .unwrap_or_else(|e| panic!("write a: {e}"));
+        std::fs::write(workspace.path().join("b.txt"), b"original b")
+            .unwrap_or_else(|e| panic!("write b: {e}"));
+
+        let mut store = Store::open(StoreConfig::new(data_dir.path()))
+            .unwrap_or_else(|e| panic!("open store: {e}"));
+        let tx = store
+            .begin_at(workspace.path())
+            .unwrap_or_else(|e| panic!("begin: {e}"));
+
+        // Modify existing file a.txt -> saves original on first touch.
+        store
+            .write(tx, &rel("a.txt"), b"shadow a")
+            .unwrap_or_else(|e| panic!("write a: {e}"));
+        assert_eq!(
+            store.read(tx, &rel("a.txt"), ReadView::Original),
+            Ok(b"original a".to_vec())
+        );
+        assert_eq!(
+            store.read(tx, &rel("a.txt"), ReadView::Shadow),
+            Ok(b"shadow a".to_vec())
+        );
+
+        // Add new file c.txt.
+        store
+            .write(tx, &rel("c.txt"), b"new c")
+            .unwrap_or_else(|e| panic!("write c: {e}"));
+
+        // Rename b.txt -> b_renamed.txt.
+        store
+            .rename(tx, &rel("b.txt"), &rel("b_renamed.txt"))
+            .unwrap_or_else(|e| panic!("rename b: {e}"));
+        assert_eq!(
+            store.read(tx, &rel("b.txt"), ReadView::Shadow),
+            Err(Error::PathNotFound { path: rel("b.txt") })
+        );
+        assert_eq!(
+            store.read(tx, &rel("b_renamed.txt"), ReadView::Shadow),
+            Ok(b"original b".to_vec())
+        );
+
+        // Delete c.txt -> whiteout.
+        store
+            .delete(tx, &rel("c.txt"))
+            .unwrap_or_else(|e| panic!("delete c: {e}"));
+        assert_eq!(
+            store.read(tx, &rel("c.txt"), ReadView::Shadow),
+            Err(Error::PathNotFound { path: rel("c.txt") })
+        );
+
+        let changes = store.changes(tx).unwrap_or_else(|e| panic!("changes: {e}"));
+        assert_eq!(
+            changes,
+            vec![
+                Change::Modified { path: rel("a.txt") },
+                Change::Renamed {
+                    from: rel("b.txt"),
+                    to: rel("b_renamed.txt"),
+                },
+            ]
+        );
+
+        // Rollback transitions to RolledBack.
+        assert!(store.rollback(tx).is_ok());
+        assert_eq!(store.transaction_state(tx), Ok(TxState::RolledBack));
+    }
+
+    #[test]
+    fn records_conflict_when_real_file_diverges_from_manifest() {
+        let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        let file_a = workspace.path().join("a.txt");
+        std::fs::write(&file_a, b"v1").unwrap_or_else(|e| panic!("write a: {e}"));
+
+        let mut store = Store::open(StoreConfig::new(data_dir.path()))
+            .unwrap_or_else(|e| panic!("open store: {e}"));
+        let tx = store
+            .begin_at(workspace.path())
+            .unwrap_or_else(|e| panic!("begin: {e}"));
+
+        // External process mutates a.txt after manifest scan!
+        std::fs::write(&file_a, b"v2-external").unwrap_or_else(|e| panic!("mutate a: {e}"));
+
+        let res = store.write(tx, &rel("a.txt"), b"shadow");
+        assert_eq!(res, Err(Error::Conflict { path: rel("a.txt") }));
+
+        let conflicts = store
+            .conflicts(tx)
+            .unwrap_or_else(|e| panic!("conflicts: {e}"));
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, rel("a.txt"));
+        assert_eq!(conflicts[0].kind, ConflictKind::ModifiedOnBoth);
+    }
+}
