@@ -45,6 +45,13 @@ impl LockGuard {
     pub fn find_mut(&mut self, rel: &RelPath) -> Option<&mut HeldFileLock> {
         self.locks.iter_mut().find(|l| l.rel_path() == rel)
     }
+
+    #[cfg(windows)]
+    pub(crate) fn release(&mut self, rel: &RelPath) {
+        if let Some(held) = self.find_mut(rel) {
+            held.file = None;
+        }
+    }
 }
 
 /// Acquires locks for all `paths` in deterministic sorted order.

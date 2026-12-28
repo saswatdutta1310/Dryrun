@@ -4,14 +4,18 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use dryrun_api::{
-    Change, CheckpointId, Conflict, ConflictKind, Error, ReadView, RelPath, Resolution, Selection,
-    TxId, TxState,
+    Change, CheckpointId, CommitReport, Conflict, ConflictKind, Error, ReadView, RelPath,
+    Resolution, Selection, TxId, TxState,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use xxhash_rust::xxh3::xxh3_128;
 
 use crate::blob::{BlobHash, BlobStore};
+use crate::failpoint;
 use crate::jail::RootJail;
+use crate::journal::{
+    JournalOp, JournalPhase, fsync_dir, stage_and_write_journal, write_journal_atomic,
+};
 use crate::lock::{LockGuard, acquire_locks};
 use crate::manifest::{EntryKind, SAMPLED_HASH_THRESHOLD_BYTES, hash_open_file};
 use crate::store::{Store, unix_timestamp_secs};
@@ -550,6 +554,119 @@ impl Store {
         }
 
         Ok(())
+    }
+
+    /// Commits `selection` from `tx` to the real folder using the crash-safe journal protocol.
+    pub fn commit(&mut self, tx: TxId, selection: &Selection) -> Result<CommitReport, Error> {
+        let all_changes = self.changes(tx)?;
+        let (selected, skipped) = partition_selection(&all_changes, selection);
+
+        let (mut guard, conflicts) = self.preflight(tx, selection)?;
+        failpoint::hit("after_lock_and_rehash");
+
+        if !conflicts.is_empty() {
+            return Ok(CommitReport {
+                tx,
+                committed: Vec::new(),
+                skipped,
+                conflicts,
+            });
+        }
+
+        let root = self.tx_root(tx)?;
+        let (mut journal, journal_path) = stage_and_write_journal(self, tx, &root, &selected)?;
+
+        self.transition(tx, TxState::Committing)?;
+        failpoint::hit("after_committing_state");
+
+        journal.phase = JournalPhase::BackingUp;
+        write_journal_atomic(&journal_path, &journal)?;
+
+        let undo_dir = PathBuf::from(&journal.undo_dir);
+        let stage_dir = PathBuf::from(&journal.stage_dir);
+
+        for op in &journal.ops {
+            match op {
+                JournalOp::Write {
+                    path,
+                    existed_before: true,
+                    undo_rel: Some(undo_rel),
+                    ..
+                }
+                | JournalOp::Delete { path, undo_rel } => {
+                    let rel = RelPath::new(path.clone())?;
+                    move_to_undo(&mut guard, &root, &undo_dir, &rel, undo_rel)?;
+                }
+                JournalOp::Write { .. } => {}
+                JournalOp::Rename {
+                    from,
+                    to,
+                    undo_from_rel,
+                    to_existed_before,
+                    undo_to_rel,
+                    ..
+                } => {
+                    let from_rel = RelPath::new(from.clone())?;
+                    move_to_undo(&mut guard, &root, &undo_dir, &from_rel, undo_from_rel)?;
+                    if *to_existed_before && let Some(u_to) = undo_to_rel {
+                        let to_rel = RelPath::new(to.clone())?;
+                        move_to_undo(&mut guard, &root, &undo_dir, &to_rel, u_to)?;
+                    }
+                }
+            }
+        }
+        fsync_dir(&undo_dir)?;
+        failpoint::hit("after_undo_move");
+
+        journal.phase = JournalPhase::Applying;
+        write_journal_atomic(&journal_path, &journal)?;
+        failpoint::hit("before_apply");
+
+        for (idx, op) in journal.ops.iter().enumerate() {
+            match op {
+                JournalOp::Write {
+                    path, staged_rel, ..
+                }
+                | JournalOp::Rename {
+                    to: path,
+                    staged_rel,
+                    ..
+                } => {
+                    let rel = RelPath::new(path.clone())?;
+                    let src = stage_dir.join(staged_rel);
+                    let dest = root.join(path);
+                    apply_staged_file(&mut guard, &rel, &src, &dest)?;
+                }
+                JournalOp::Delete { path, .. } => {
+                    let dest = root.join(path);
+                    if let Some(parent) = dest.parent() {
+                        fsync_dir(parent)?;
+                    }
+                }
+            }
+            if idx == 0 {
+                failpoint::hit("after_apply_one");
+            }
+        }
+        failpoint::hit("after_apply_all");
+
+        let _ = fs::remove_dir_all(&stage_dir);
+        fsync_dir(&root)?;
+
+        journal.phase = JournalPhase::Committed;
+        write_journal_atomic(&journal_path, &journal)?;
+        failpoint::hit("before_mark_committed");
+
+        self.transition(tx, TxState::Committed)?;
+        drop(guard);
+
+        let committed = selected.into_iter().map(|c| c.path().clone()).collect();
+        Ok(CommitReport {
+            tx,
+            committed,
+            skipped,
+            conflicts: Vec::new(),
+        })
     }
 
     /// Returns all conflicts recorded for transaction `tx`.
@@ -1142,6 +1259,90 @@ impl Store {
             message: format!("unable to allocate KeepBoth sibling path for `{path}`"),
         })
     }
+}
+
+fn partition_selection(all: &[Change], selection: &Selection) -> (Vec<Change>, Vec<RelPath>) {
+    let mut selected = Vec::new();
+    let mut skipped = Vec::new();
+
+    for change in all {
+        let is_selected = match change {
+            Change::Renamed { from, to } => selection.contains(to) || selection.contains(from),
+            _ => selection.contains(change.path()),
+        };
+        if is_selected {
+            selected.push(change.clone());
+        } else {
+            skipped.push(change.path().clone());
+        }
+    }
+
+    (selected, skipped)
+}
+
+fn move_to_undo(
+    guard: &mut LockGuard,
+    root: &Path,
+    undo_dir: &Path,
+    rel: &RelPath,
+    undo_rel: &str,
+) -> Result<(), Error> {
+    #[cfg(windows)]
+    guard.release(rel);
+    #[cfg(not(windows))]
+    let _ = guard;
+
+    let src = root.join(rel.as_str());
+    let dest = undo_dir.join(undo_rel);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| Error::Engine {
+            path: Some(rel.clone()),
+            message: format!("failed to create undo subdir `{}`: {e}", parent.display()),
+        })?;
+    }
+    fs::rename(&src, &dest).map_err(|e| Error::Engine {
+        path: Some(rel.clone()),
+        message: format!("failed to move `{rel}` to undo backup: {e}"),
+    })?;
+    if let Some(parent) = dest.parent() {
+        fsync_dir(parent)?;
+    }
+    Ok(())
+}
+
+fn apply_staged_file(
+    guard: &mut LockGuard,
+    rel: &RelPath,
+    src: &Path,
+    dest: &Path,
+) -> Result<(), Error> {
+    #[cfg(windows)]
+    guard.release(rel);
+    #[cfg(not(windows))]
+    let _ = guard;
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| Error::Engine {
+            path: Some(rel.clone()),
+            message: format!("failed to create target subdir `{}`: {e}", parent.display()),
+        })?;
+    }
+    fs::rename(src, dest).map_err(|e| Error::Engine {
+        path: Some(rel.clone()),
+        message: format!("failed to move staged file `{rel}` into place: {e}"),
+    })?;
+    let file = fs::File::open(dest).map_err(|e| Error::Engine {
+        path: Some(rel.clone()),
+        message: format!("failed to open committed file `{rel}` for fsync: {e}"),
+    })?;
+    file.sync_all().map_err(|e| Error::Engine {
+        path: Some(rel.clone()),
+        message: format!("failed to fsync committed file `{rel}`: {e}"),
+    })?;
+    if let Some(parent) = dest.parent() {
+        fsync_dir(parent)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1767,5 +1968,79 @@ mod tests {
                 }])
             );
         }
+    }
+
+    #[test]
+    fn commits_added_modified_deleted_and_renamed_files_with_undo_backup() {
+        let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        std::fs::write(workspace.path().join("keep.txt"), b"old-keep")
+            .unwrap_or_else(|e| panic!("write keep: {e}"));
+        std::fs::write(workspace.path().join("remove.txt"), b"bye")
+            .unwrap_or_else(|e| panic!("write remove: {e}"));
+        std::fs::write(workspace.path().join("old_name.txt"), b"moved")
+            .unwrap_or_else(|e| panic!("write old_name: {e}"));
+
+        let mut store =
+            Store::open(StoreConfig::new(data_dir.path())).unwrap_or_else(|e| panic!("open: {e}"));
+        let tx = store
+            .begin_at(workspace.path())
+            .unwrap_or_else(|e| panic!("begin: {e}"));
+
+        store
+            .write(tx, &rel("keep.txt"), b"new-keep")
+            .unwrap_or_else(|e| panic!("write keep: {e}"));
+        store
+            .write(tx, &rel("sub/added.txt"), b"added")
+            .unwrap_or_else(|e| panic!("write added: {e}"));
+        store
+            .delete(tx, &rel("remove.txt"))
+            .unwrap_or_else(|e| panic!("delete: {e}"));
+        store
+            .rename(tx, &rel("old_name.txt"), &rel("new_name.txt"))
+            .unwrap_or_else(|e| panic!("rename: {e}"));
+
+        let report = store
+            .commit(tx, &Selection::All)
+            .unwrap_or_else(|e| panic!("commit: {e}"));
+        assert!(report.conflicts.is_empty());
+        assert!(report.skipped.is_empty());
+        assert_eq!(report.committed.len(), 4);
+        assert_eq!(store.transaction_state(tx), Ok(TxState::Committed));
+
+        assert_eq!(
+            std::fs::read(workspace.path().join("keep.txt"))
+                .unwrap_or_else(|e| panic!("read keep: {e}")),
+            b"new-keep"
+        );
+        assert_eq!(
+            std::fs::read(workspace.path().join("sub/added.txt"))
+                .unwrap_or_else(|e| panic!("read added: {e}")),
+            b"added"
+        );
+        assert!(!workspace.path().join("remove.txt").exists());
+        assert!(!workspace.path().join("old_name.txt").exists());
+        assert_eq!(
+            std::fs::read(workspace.path().join("new_name.txt"))
+                .unwrap_or_else(|e| panic!("read new_name: {e}")),
+            b"moved"
+        );
+
+        let undo_dir = crate::journal::tx_undo_dir(workspace.path(), tx);
+        assert_eq!(
+            std::fs::read(undo_dir.join("orig/keep.txt"))
+                .unwrap_or_else(|e| panic!("read undo keep: {e}")),
+            b"old-keep"
+        );
+        assert_eq!(
+            std::fs::read(undo_dir.join("orig/remove.txt"))
+                .unwrap_or_else(|e| panic!("read undo remove: {e}")),
+            b"bye"
+        );
+        assert_eq!(
+            std::fs::read(undo_dir.join("orig/old_name.txt"))
+                .unwrap_or_else(|e| panic!("read undo old_name: {e}")),
+            b"moved"
+        );
     }
 }
