@@ -395,6 +395,13 @@ impl Store {
         let mut guard = acquire_locks(&jail, &paths)?;
         let manifest_meta = self.manifest_file_meta(raw_tx)?;
         let mut detected = Vec::new();
+        let existing_conflicts = self.conflicts(tx)?;
+
+        for existing in existing_conflicts {
+            if paths.contains(&existing.path) {
+                detected.push(existing);
+            }
+        }
 
         for change in &selected {
             match change {
@@ -690,6 +697,7 @@ impl Store {
         let undo_dir = tx_undo_dir(&root, tx);
 
         let undo_tx = self.begin_at(&root)?;
+        let mut post_commit_conflicts = Vec::new();
 
         for op in &journal.ops {
             match op {
@@ -699,6 +707,13 @@ impl Store {
                     ..
                 } => {
                     let rel = RelPath::new(path.clone())?;
+                    let expected = self.read(tx, &rel, ReadView::Shadow)?;
+                    if let Some(kind) = check_post_commit_file(&root.join(path), &expected)? {
+                        post_commit_conflicts.push(Conflict {
+                            path: rel.clone(),
+                            kind,
+                        });
+                    }
                     self.delete(undo_tx, &rel)?;
                 }
                 JournalOp::Write {
@@ -706,9 +721,30 @@ impl Store {
                     existed_before: true,
                     undo_rel: Some(undo_rel),
                     ..
-                }
-                | JournalOp::Delete { path, undo_rel } => {
+                } => {
                     let rel = RelPath::new(path.clone())?;
+                    let expected = self.read(tx, &rel, ReadView::Shadow)?;
+                    if let Some(kind) = check_post_commit_file(&root.join(path), &expected)? {
+                        post_commit_conflicts.push(Conflict {
+                            path: rel.clone(),
+                            kind,
+                        });
+                    }
+                    let orig_bytes =
+                        fs::read(undo_dir.join(undo_rel)).map_err(|e| Error::Engine {
+                            path: Some(rel.clone()),
+                            message: format!("failed to read saved original for `{rel}`: {e}"),
+                        })?;
+                    self.write(undo_tx, &rel, &orig_bytes)?;
+                }
+                JournalOp::Delete { path, undo_rel } => {
+                    let rel = RelPath::new(path.clone())?;
+                    if root.join(path).exists() {
+                        post_commit_conflicts.push(Conflict {
+                            path: rel.clone(),
+                            kind: ConflictKind::AddedOnBoth,
+                        });
+                    }
                     let orig_bytes =
                         fs::read(undo_dir.join(undo_rel)).map_err(|e| Error::Engine {
                             path: Some(rel.clone()),
@@ -726,6 +762,19 @@ impl Store {
                 } => {
                     let from_rel = RelPath::new(from.clone())?;
                     let to_rel = RelPath::new(to.clone())?;
+                    let expected_to = self.read(tx, &to_rel, ReadView::Shadow)?;
+                    if let Some(kind) = check_post_commit_file(&root.join(to), &expected_to)? {
+                        post_commit_conflicts.push(Conflict {
+                            path: to_rel.clone(),
+                            kind,
+                        });
+                    }
+                    if root.join(from).exists() {
+                        post_commit_conflicts.push(Conflict {
+                            path: from_rel.clone(),
+                            kind: ConflictKind::AddedOnBoth,
+                        });
+                    }
                     self.rename(undo_tx, &to_rel, &from_rel)?;
                     if *to_existed_before && let Some(u_to) = undo_to_rel {
                         let orig_to = fs::read(undo_dir.join(u_to)).map_err(|e| Error::Engine {
@@ -736,6 +785,14 @@ impl Store {
                     }
                 }
             }
+        }
+
+        if !post_commit_conflicts.is_empty() {
+            for conflict in &post_commit_conflicts {
+                self.record_conflict(undo_tx, &conflict.path, conflict.kind)?;
+            }
+            self.transition(undo_tx, TxState::Preflight)?;
+            self.transition(undo_tx, TxState::Conflict)?;
         }
 
         Ok(undo_tx)
@@ -1418,6 +1475,31 @@ fn apply_staged_file(
         fsync_dir(parent)?;
     }
     Ok(())
+}
+
+fn check_post_commit_file(
+    disk_path: &Path,
+    committed_bytes: &[u8],
+) -> Result<Option<ConflictKind>, Error> {
+    match fs::read(disk_path) {
+        Ok(actual) => {
+            if xxh3_128(&actual) != xxh3_128(committed_bytes) {
+                Ok(Some(ConflictKind::ModifiedOnBoth))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Ok(Some(ConflictKind::DeletedOnHostModifiedInShadow))
+        }
+        Err(e) => Err(Error::Engine {
+            path: None,
+            message: format!(
+                "failed to read `{}` during undo check: {e}",
+                disk_path.display()
+            ),
+        }),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2256,5 +2338,49 @@ mod tests {
         );
         assert!(!workspace.path().join("add.txt").exists());
         assert!(!workspace.path().join("ren_b.txt").exists());
+    }
+
+    #[test]
+    fn undo_warns_with_conflict_and_never_overwrites_newer_edits() {
+        let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        let file_path = workspace.path().join("doc.txt");
+        std::fs::write(&file_path, b"v1").unwrap_or_else(|e| panic!("write v1: {e}"));
+
+        let mut store =
+            Store::open(StoreConfig::new(data_dir.path())).unwrap_or_else(|e| panic!("open: {e}"));
+        let tx = store
+            .begin_at(workspace.path())
+            .unwrap_or_else(|e| panic!("begin: {e}"));
+        store
+            .write(tx, &rel("doc.txt"), b"v2")
+            .unwrap_or_else(|e| panic!("write v2: {e}"));
+        store
+            .commit(tx, &Selection::All)
+            .unwrap_or_else(|e| panic!("commit: {e}"));
+
+        // User edits doc.txt after the commit!
+        std::fs::write(&file_path, b"v3-newer-edit").unwrap_or_else(|e| panic!("write v3: {e}"));
+
+        let undo_tx = store.undo(tx).unwrap_or_else(|e| panic!("undo: {e}"));
+        assert_eq!(store.transaction_state(undo_tx), Ok(TxState::Conflict));
+
+        let conflicts = store
+            .conflicts(undo_tx)
+            .unwrap_or_else(|e| panic!("conflicts: {e}"));
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, rel("doc.txt"));
+        assert_eq!(conflicts[0].kind, ConflictKind::ModifiedOnBoth);
+
+        // Attempting to commit undo_tx must return the conflict and never overwrite v3-newer-edit.
+        let report = store
+            .commit(undo_tx, &Selection::All)
+            .unwrap_or_else(|e| panic!("commit undo: {e}"));
+        assert_eq!(report.conflicts, conflicts);
+        assert!(report.committed.is_empty());
+        assert_eq!(
+            std::fs::read(&file_path).unwrap_or_else(|e| panic!("read doc: {e}")),
+            b"v3-newer-edit"
+        );
     }
 }
