@@ -11,7 +11,7 @@ fn main() {
     let mut input = stdin.lock();
     let stdout = io::stdout();
     let mut output = stdout.lock();
-    let config = OutputConfig::from_env();
+    let config = OutputConfig::from_args_and_env(&args);
 
     if let Err(err) = run_with_io(&args, &mut engine, &mut input, &mut output, &config) {
         let _ = err.write_to(&mut io::stderr(), &config);

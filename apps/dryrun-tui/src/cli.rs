@@ -7,8 +7,8 @@ use std::io::{BufRead, Write};
 use dryrun_api::{Error, RelPath, Resolution, Selection, ShadowEngine, TxId};
 
 use crate::render::{
-    build_review_card, format_engine_error, render_begin, render_commit_report, render_history,
-    render_review_card, render_status,
+    build_review_card, format_engine_error, render_ack, render_begin, render_commit_report,
+    render_history, render_review_card, render_status,
 };
 
 /// Output formatting configuration.
@@ -29,6 +29,20 @@ impl OutputConfig {
             json: false,
             no_color,
         }
+    }
+
+    /// Builds an [`OutputConfig`] from CLI flags and `NO_COLOR`.
+    #[must_use]
+    pub fn from_args_and_env(args: &[String]) -> Self {
+        let mut cfg = Self::from_env();
+        for arg in args {
+            match arg.as_str() {
+                "--json" => cfg.json = true,
+                "--no-color" => cfg.no_color = true,
+                _ => {}
+            }
+        }
+        cfg
     }
 }
 
@@ -53,8 +67,17 @@ impl CliError {
 
     /// Formats and writes the error to `writer`.
     pub fn write_to(&self, writer: &mut dyn Write, config: &OutputConfig) -> std::io::Result<()> {
-        let _ = config;
-        writeln!(writer, "[ERROR] {} Next: {}", self.what, self.next)
+        if config.json {
+            writeln!(
+                writer,
+                "{{\"ok\":false,\"error\":{},\"next_step\":{}}}",
+                crate::render::json_str(&self.what),
+                crate::render::json_str(&self.next)
+            )
+        } else {
+            let tag = crate::render::paint("[ERROR]", "31;1", config);
+            writeln!(writer, "{tag} {} Next: {}", self.what, self.next)
+        }
     }
 }
 
@@ -163,7 +186,12 @@ pub fn run_with_io(
             let tx = resolve_tx(engine, tx_override)?;
             let path = RelPath::new(raw_path)?;
             engine.write(tx, &path, contents.as_bytes())?;
-            writeln!(output, "[OK] Wrote '{}' in {tx}.", path.as_str()).map_err(io_err)?;
+            writeln!(
+                output,
+                "{}",
+                render_ack("write", tx, Some(path.as_str()), None, &config)
+            )
+            .map_err(io_err)?;
         }
         "rm" => {
             let raw_path = positional.get(1).ok_or_else(|| {
@@ -174,8 +202,8 @@ pub fn run_with_io(
             engine.delete(tx, &path)?;
             writeln!(
                 output,
-                "[OK] Marked '{}' for removal in {tx}.",
-                path.as_str()
+                "{}",
+                render_ack("rm", tx, Some(path.as_str()), None, &config)
             )
             .map_err(io_err)?;
         }
@@ -195,9 +223,8 @@ pub fn run_with_io(
             engine.rename(tx, &from, &to)?;
             writeln!(
                 output,
-                "[OK] Renamed '{}' -> '{}' in {tx}.",
-                from.as_str(),
-                to.as_str()
+                "{}",
+                render_ack("mv", tx, Some(from.as_str()), Some(to.as_str()), &config)
             )
             .map_err(io_err)?;
         }
@@ -255,15 +282,20 @@ pub fn run_with_io(
             engine.resolve(tx, &path, resolution)?;
             writeln!(
                 output,
-                "[OK] Resolved conflict at '{}' in {tx}.",
-                path.as_str()
+                "{}",
+                render_ack("resolve", tx, Some(path.as_str()), None, &config)
             )
             .map_err(io_err)?;
         }
         "rollback" => {
             let tx = resolve_tx(engine, tx_override)?;
             engine.rollback(tx)?;
-            writeln!(output, "[OK] Rolled back {tx}.").map_err(io_err)?;
+            writeln!(
+                output,
+                "{}",
+                render_ack("rollback", tx, None, None, &config)
+            )
+            .map_err(io_err)?;
         }
         "undo" => {
             let target_tx = match positional.get(1) {
@@ -281,7 +313,8 @@ pub fn run_with_io(
             let undo_tx = engine.undo(target_tx)?;
             writeln!(
                 output,
-                "[OK] Created undo transaction {undo_tx} for {target_tx}. Run 'dryrun preview --tx {undo_tx}' to review."
+                "{}",
+                render_ack("undo", undo_tx, None, Some(&target_tx.to_string()), &config)
             )
             .map_err(io_err)?;
         }
