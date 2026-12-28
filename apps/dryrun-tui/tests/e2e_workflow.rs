@@ -98,15 +98,24 @@ fn locked_file_blocks_commit_cleanly() -> Result<(), CliError> {
     )?;
 
     let jail = RootJail::new(&root)?;
-    let _guard = acquire_locks(&jail, &[RelPath::new("notes.txt")?])?;
+    let guard = acquire_locks(&jail, &[RelPath::new("notes.txt")?])?;
 
     let res = exec(&["commit", "--yes"], &mut engine, "");
-    assert!(res.is_err(), "expected commit to fail while file is locked");
+    drop(guard);
+
+    let Err(err) = res else {
+        panic!("expected commit to fail while file is locked");
+    };
+    assert!(
+        err.what.contains("notes.txt") && err.what.contains("locked"),
+        "expected lock error naming notes.txt, got: {}",
+        err.what
+    );
+
     let orig =
         fs::read_to_string(root.join("notes.txt")).map_err(|e| CliError::new(e.to_string(), ""))?;
     assert!(orig.contains("Meadowbrook Bakery"));
 
-    drop(_guard);
     let _ = fs::remove_dir_all(root.parent().unwrap_or(&root));
     Ok(())
 }
