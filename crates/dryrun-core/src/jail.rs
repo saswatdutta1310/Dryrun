@@ -4,6 +4,8 @@ use std::path::{Component, Path, PathBuf};
 
 use dryrun_api::{Error, RelPath};
 
+use crate::policy::ensure_not_sensitive;
+
 /// Confines all path resolution to a canonical transaction root directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootJail {
@@ -45,6 +47,7 @@ impl RootJail {
 
     /// Resolves `rel` inside the canonical root, blocking escaping symlinks and junctions.
     pub fn resolve(&self, rel: &RelPath) -> Result<PathBuf, Error> {
+        ensure_not_sensitive(rel)?;
         let segments: Vec<&str> = rel.as_str().split('/').collect();
         let mut cur = self.canonical_root.clone();
 
@@ -91,6 +94,10 @@ impl RootJail {
             });
         }
 
+        if let Ok(resolved_rel) = self.path_to_rel(&cur) {
+            ensure_not_sensitive(&resolved_rel)?;
+        }
+
         Ok(cur)
     }
 
@@ -101,13 +108,19 @@ impl RootJail {
             message: format!("failed to canonicalize `{}`: {e}", candidate.display()),
         })?;
 
-        let relative = canonical
+        let rel = self.path_to_rel(&canonical)?;
+        ensure_not_sensitive(&rel)?;
+        Ok(rel)
+    }
+
+    fn path_to_rel(&self, path: &Path) -> Result<RelPath, Error> {
+        let relative = path
             .strip_prefix(&self.canonical_root)
             .map_err(|_| Error::Engine {
                 path: None,
                 message: format!(
                     "path `{}` escapes transaction root `{}`",
-                    candidate.display(),
+                    path.display(),
                     self.canonical_root.display()
                 ),
             })?;
@@ -118,14 +131,14 @@ impl RootJail {
                 Component::Normal(seg) => {
                     let s = seg.to_str().ok_or_else(|| Error::Engine {
                         path: None,
-                        message: format!("non-UTF-8 path component in `{}`", candidate.display()),
+                        message: format!("non-UTF-8 path component in `{}`", path.display()),
                     })?;
                     parts.push(s);
                 }
                 _ => {
                     return Err(Error::Engine {
                         path: None,
-                        message: format!("invalid path component in `{}`", candidate.display()),
+                        message: format!("invalid path component in `{}`", path.display()),
                     });
                 }
             }
@@ -315,5 +328,12 @@ mod tests {
             resolved_in,
             std::fs::canonicalize(&inside_file).unwrap_or_else(|e| panic!("canon: {e}"))
         );
+
+        // Symlink inside root pointing to a sensitive file must also be blocked.
+        let env_file = workspace.path().join(".env");
+        std::fs::write(&env_file, b"SECRET=1").unwrap_or_else(|e| panic!("write env: {e}"));
+        symlink(&env_file, workspace.path().join("alias_env"))
+            .unwrap_or_else(|e| panic!("symlink env: {e}"));
+        assert!(jail.resolve_raw("alias_env").is_err());
     }
 }
