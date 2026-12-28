@@ -15,5 +15,8 @@ dryrun-api = { path = "../../crates/dryrun-api" }
 dryrun-core = { path = "../../crates/dryrun-core" }
 dryrun-diff = { path = "../../crates/dryrun-diff" }
 
+[dev-dependencies]
+dryrun-testkit = { path = "../../crates/dryrun-testkit" }
+
 [lints]
 workspace = true
