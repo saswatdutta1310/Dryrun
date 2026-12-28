@@ -7,6 +7,7 @@ use crate::binary::{
     BinaryFileInfo, BinaryKind, BinarySummary, detect_binary_kind, summarize_binary_change,
 };
 use crate::text::{TextDiff, diff_text_bytes, is_text_bytes};
+use crate::xlsx::{XlsxDiff, diff_xlsx_bytes};
 
 /// High-level classification of a file's content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,16 +54,18 @@ pub struct RenamedFile {
 }
 
 /// Content-level change for a file that exists at the same path in both trees.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FileContentChange {
     /// Both old and new versions are valid UTF-8 text.
     Text(TextDiff),
+    /// Both old and new versions are XLSX spreadsheets.
+    Xlsx(XlsxDiff),
     /// At least one version is binary.
     Binary(BinarySummary),
 }
 
 /// A single structured change between two file trees.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TreeChange {
     /// File exists only in the new tree.
     Added { path: PathBuf, info: FileInfo },
@@ -89,7 +92,7 @@ impl TreeChange {
 }
 
 /// Structured diff between two in-memory file trees.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TreeDiff {
     /// Ordered list of changes between the old and new trees.
     pub changes: Vec<TreeChange>,
@@ -120,24 +123,27 @@ pub fn diff_trees(old: &BTreeMap<PathBuf, &[u8]>, new: &BTreeMap<PathBuf, &[u8]>
         match new.get(path) {
             Some(&new_bytes) => {
                 if old_bytes != new_bytes {
-                    let change = match diff_text_bytes(old_bytes, new_bytes) {
-                        Some(text_diff) => FileContentChange::Text(text_diff),
-                        None => {
-                            let summary = summarize_binary_change(old_bytes, new_bytes).unwrap_or(
-                                BinarySummary {
-                                    old: BinaryFileInfo {
-                                        kind: BinaryKind::Unknown,
-                                        size: old_bytes.len(),
-                                    },
-                                    new: BinaryFileInfo {
-                                        kind: BinaryKind::Unknown,
-                                        size: new_bytes.len(),
-                                    },
-                                    size_delta: 0,
+                    let change = if detect_binary_kind(old_bytes) == BinaryKind::Xlsx
+                        && detect_binary_kind(new_bytes) == BinaryKind::Xlsx
+                    {
+                        FileContentChange::Xlsx(diff_xlsx_bytes(old_bytes, new_bytes))
+                    } else if let Some(text_diff) = diff_text_bytes(old_bytes, new_bytes) {
+                        FileContentChange::Text(text_diff)
+                    } else {
+                        let summary = summarize_binary_change(old_bytes, new_bytes).unwrap_or(
+                            BinarySummary {
+                                old: BinaryFileInfo {
+                                    kind: BinaryKind::Unknown,
+                                    size: old_bytes.len(),
                                 },
-                            );
-                            FileContentChange::Binary(summary)
-                        }
+                                new: BinaryFileInfo {
+                                    kind: BinaryKind::Unknown,
+                                    size: new_bytes.len(),
+                                },
+                                size_delta: 0,
+                            },
+                        );
+                        FileContentChange::Binary(summary)
                     };
                     changes.push(TreeChange::Modified {
                         path: path.clone(),

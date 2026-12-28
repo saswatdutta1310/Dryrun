@@ -3,6 +3,7 @@
 mod binary;
 mod text;
 mod tree;
+mod xlsx;
 
 pub use binary::{
     BinaryFileInfo, BinaryKind, BinarySummary, detect_binary_kind, summarize_binary_change,
@@ -14,4 +15,7 @@ pub use text::{
 };
 pub use tree::{
     FileContentChange, FileInfo, FileKind, RenamedFile, TreeChange, TreeDiff, diff_trees,
+};
+pub use xlsx::{
+    CellDiff, CellSnapshot, CellValue, SheetChangeKind, SheetDiff, XlsxDiff, diff_xlsx_bytes,
 };
