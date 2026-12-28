@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Dryrun — Component &amp; Token Gallery</title>
+    <link rel="stylesheet" href="./styles/tokens.css" />
+    <link rel="stylesheet" href="./styles/base.css" />
+    <link rel="stylesheet" href="./styles/components.css" />
+    <link rel="stylesheet" href="./styles/gallery.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to gallery content</a>
+
+    <header class="gallery-header">
+      <div class="gallery-header__inner">
+        <div class="gallery-brand">
+          <span class="gallery-brand__mark" id="brand-mark"></span>
+          <span>Dryrun UI</span>
+        </div>
+
+        <nav class="gallery-nav" aria-label="Gallery sections">
+          <a href="#tokens">Tokens</a>
+          <a href="#buttons">Buttons</a>
+          <a href="#inputs">Inputs</a>
+          <a href="#badges">Risk Badges</a>
+          <a href="#files">File Rows</a>
+          <a href="#cards-dialogs">Cards &amp; Dialogs</a>
+        </nav>
+
+        <div id="theme-controls"></div>
+      </div>
+    </header>
+
+    <main id="main-content" class="gallery-main">
+      <section class="gallery-hero" aria-labelledby="gallery-title">
+        <p class="gallery-kicker">[ design system / component gallery ]</p>
+        <h1 id="gallery-title" class="gallery-title">
+          Calm, inspectable primitives for reviewing shadow workspace changes.
+        </h1>
+        <p class="gallery-lead">
+          Built with plain HTML, CSS custom properties, and ES modules. Every state pairs
+          explicit text and icons with WCAG AA contrast in both light and dark polarity.
+        </p>
+      </section>
+
+      <section id="tokens" class="gallery-section" aria-labelledby="tokens-heading">
+        <div class="gallery-section__head">
+          <h2 id="tokens-heading" class="gallery-section__title">Color &amp; Motion Tokens</h2>
+          <span class="gallery-section__meta">oklch · reduced-motion aware</span>
+        </div>
+        <div id="token-swatches" class="gallery-grid"></div>
+      </section>
+
+      <section id="buttons" class="gallery-section" aria-labelledby="buttons-heading">
+        <div class="gallery-section__head">
+          <h2 id="buttons-heading" class="gallery-section__title">Buttons</h2>
+          <span class="gallery-section__meta">primary · secondary · ghost · danger</span>
+        </div>
+        <div id="button-gallery" class="gallery-grid"></div>
+      </section>
+
+      <section id="inputs" class="gallery-section" aria-labelledby="inputs-heading">
+        <div class="gallery-section__head">
+          <h2 id="inputs-heading" class="gallery-section__title">Inputs</h2>
+          <span class="gallery-section__meta">default · hint · error · disabled · readonly</span>
+        </div>
+        <div id="input-gallery" class="gallery-grid"></div>
+      </section>
+
+      <section id="badges" class="gallery-section" aria-labelledby="badges-heading">
+        <div class="gallery-section__head">
+          <h2 id="badges-heading" class="gallery-section__title">Risk Badges</h2>
+          <span class="gallery-section__meta">icon + text label</span>
+        </div>
+        <div id="badge-gallery" class="gallery-row"></div>
+      </section>
+
+      <section id="files" class="gallery-section" aria-labelledby="files-heading">
+        <div class="gallery-section__head">
+          <h2 id="files-heading" class="gallery-section__title">File Rows</h2>
+          <span class="gallery-section__meta">added · modified · renamed · deleted · conflict</span>
+        </div>
+        <div id="file-gallery"></div>
+      </section>
+
+      <section id="cards-dialogs" class="gallery-section" aria-labelledby="cards-heading">
+        <div class="gallery-section__head">
+          <h2 id="cards-heading" class="gallery-section__title">Cards &amp; Dialogs</h2>
+          <span class="gallery-section__meta">review card · modal confirmation</span>
+        </div>
+        <div id="card-dialog-gallery" class="gallery-grid"></div>
+        <p id="dialog-status" class="gallery-status" role="status" aria-live="polite"></p>
+      </section>
+    </main>
+
+    <script type="module" src="./src/gallery.js"></script>
+  </body>
+</html>
