@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use dryrun_api::{Change, Error as ApiError, ShadowEngine, TxId, TxState};
 use dryrun_core::WorkspaceEngine;
 use dryrun_llm::{
@@ -20,6 +23,38 @@ pub enum AgentError {
     Engine(#[from] ApiError),
     #[error("llm error: {0}")]
     Llm(#[from] LlmError),
+    #[error("task {tx} was cancelled")]
+    Cancelled { tx: TxId },
+    #[error("task {tx} exceeded step limit ({max_steps})")]
+    StepLimitExceeded { tx: TxId, max_steps: usize },
+    #[error("task {tx} exceeded token limit ({used} > {max_tokens})")]
+    TokenLimitExceeded {
+        tx: TxId,
+        used: u64,
+        max_tokens: u64,
+    },
+}
+
+/// Cooperative cancellation handle for an in-flight agent run.
+#[derive(Debug, Clone, Default)]
+pub struct CancelHandle {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancelHandle {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
 }
 
 /// Configuration for running an agent task.
@@ -61,6 +96,17 @@ pub async fn run_task(
     config: &AgentConfig,
     task_prompt: &str,
 ) -> Result<AgentOutcome, AgentError> {
+    run_task_with_cancel(engine, provider, config, task_prompt, &CancelHandle::new()).await
+}
+
+/// Runs `task_prompt` with cooperative cancellation, step/token caps, and ends in `PREVIEW`.
+pub async fn run_task_with_cancel(
+    engine: &mut WorkspaceEngine,
+    provider: &dyn LlmProvider,
+    config: &AgentConfig,
+    task_prompt: &str,
+    cancel: &CancelHandle,
+) -> Result<AgentOutcome, AgentError> {
     let tx = engine.begin()?;
     let system = config
         .system_prompt
@@ -71,9 +117,21 @@ pub async fn run_task(
     let tools = shadow_tool_definitions();
     let mut total_tokens = TokenUsage::default();
     let mut steps_taken = 0usize;
-    let mut final_text = String::new();
+    let final_text;
 
     loop {
+        if cancel.is_cancelled() {
+            engine.store_mut().transition(tx, TxState::Preview)?;
+            return Err(AgentError::Cancelled { tx });
+        }
+        if steps_taken >= config.max_steps {
+            engine.store_mut().transition(tx, TxState::Preview)?;
+            return Err(AgentError::StepLimitExceeded {
+                tx,
+                max_steps: config.max_steps,
+            });
+        }
+
         steps_taken += 1;
 
         let mut req = CompletionRequest::new(config.model.clone(), messages.clone());
@@ -86,6 +144,20 @@ pub async fn run_task(
             total_tokens.prompt_tokens += usage.prompt_tokens;
             total_tokens.completion_tokens += usage.completion_tokens;
             total_tokens.total_tokens += usage.total_tokens;
+        }
+
+        if cancel.is_cancelled() {
+            engine.store_mut().transition(tx, TxState::Preview)?;
+            return Err(AgentError::Cancelled { tx });
+        }
+
+        if total_tokens.total_tokens > config.max_tokens {
+            engine.store_mut().transition(tx, TxState::Preview)?;
+            return Err(AgentError::TokenLimitExceeded {
+                tx,
+                used: total_tokens.total_tokens,
+                max_tokens: config.max_tokens,
+            });
         }
 
         if resp.tool_calls.is_empty() {
@@ -106,7 +178,11 @@ pub async fn run_task(
         }
 
         if steps_taken >= config.max_steps {
-            break;
+            engine.store_mut().transition(tx, TxState::Preview)?;
+            return Err(AgentError::StepLimitExceeded {
+                tx,
+                max_steps: config.max_steps,
+            });
         }
     }
 
@@ -138,7 +214,7 @@ mod tests {
     use futures::stream;
     use tempfile::TempDir;
 
-    use super::{AgentConfig, run_task};
+    use super::{AgentConfig, AgentError, CancelHandle, run_task, run_task_with_cancel};
 
     struct ScriptedProvider {
         turns: Mutex<VecDeque<Vec<StreamEvent>>>,
@@ -251,5 +327,95 @@ mod tests {
                 .unwrap_or_else(|e| panic!("read real: {e}")),
             b"before"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn enforces_step_limit_token_limit_and_cancellation() {
+        // Step limit
+        {
+            let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+            let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+            let mut engine =
+                WorkspaceEngine::open(StoreConfig::new(data_dir.path()), workspace.path())
+                    .unwrap_or_else(|e| panic!("open: {e}"));
+
+            let provider = ScriptedProvider::new(vec![vec![StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("c1".to_owned()),
+                name: Some("shadow_list".to_owned()),
+                arguments_delta: "{}".to_owned(),
+            }]]);
+
+            let mut cfg = AgentConfig::new("m");
+            cfg.max_steps = 1;
+            let err = run_task(&mut engine, &provider, &cfg, "loop")
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected step limit error"));
+            assert!(
+                matches!(err, AgentError::StepLimitExceeded { tx, max_steps: 1 } if {
+                    engine.status(tx).map(|s| s.state) == Ok(TxState::Preview)
+                })
+            );
+        }
+
+        // Token limit
+        {
+            let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+            let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+            let mut engine =
+                WorkspaceEngine::open(StoreConfig::new(data_dir.path()), workspace.path())
+                    .unwrap_or_else(|e| panic!("open: {e}"));
+
+            let provider = ScriptedProvider::new(vec![vec![
+                StreamEvent::TextDelta("done".to_owned()),
+                StreamEvent::Usage(TokenUsage {
+                    prompt_tokens: 15,
+                    completion_tokens: 15,
+                    total_tokens: 30,
+                }),
+            ]]);
+
+            let mut cfg = AgentConfig::new("m");
+            cfg.max_tokens = 20;
+            let err = run_task(&mut engine, &provider, &cfg, "tokens")
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected token limit error"));
+            assert!(matches!(
+                err,
+                AgentError::TokenLimitExceeded {
+                    used: 30,
+                    max_tokens: 20,
+                    ..
+                }
+            ));
+        }
+
+        // Cancellation
+        {
+            let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+            let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+            let mut engine =
+                WorkspaceEngine::open(StoreConfig::new(data_dir.path()), workspace.path())
+                    .unwrap_or_else(|e| panic!("open: {e}"));
+
+            let provider =
+                ScriptedProvider::new(vec![vec![StreamEvent::TextDelta("hi".to_owned())]]);
+            let cancel = CancelHandle::new();
+            cancel.cancel();
+
+            let err = run_task_with_cancel(
+                &mut engine,
+                &provider,
+                &AgentConfig::new("m"),
+                "cancelled",
+                &cancel,
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected cancelled error"));
+            assert!(matches!(err, AgentError::Cancelled { .. }));
+        }
     }
 }
