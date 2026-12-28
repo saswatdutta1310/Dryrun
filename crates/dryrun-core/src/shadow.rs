@@ -4,8 +4,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use dryrun_api::{
-    Change, CheckpointId, Conflict, ConflictKind, Error, ReadView, RelPath, Selection, TxId,
-    TxState,
+    Change, CheckpointId, Conflict, ConflictKind, Error, ReadView, RelPath, Resolution, Selection,
+    TxId, TxState,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use xxhash_rust::xxh3::xxh3_128;
@@ -464,6 +464,94 @@ impl Store {
         Ok((guard, detected))
     }
 
+    /// Resolves a recorded conflict for `path` using `resolution`.
+    pub fn resolve(
+        &mut self,
+        tx: TxId,
+        path: &RelPath,
+        resolution: Resolution,
+    ) -> Result<(), Error> {
+        let state = self.transaction_state(tx)?;
+        if state.is_terminal() {
+            return Err(Error::InvalidState {
+                id: tx,
+                state,
+                expected: "non-terminal state",
+            });
+        }
+
+        let raw_tx = raw_tx_id(tx)?;
+        let has_conflict: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM conflicts WHERE tx_id = ?1 AND rel_path = ?2)",
+                params![raw_tx, path.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to query conflict for `{path}`: {e}"),
+            })?;
+
+        if !has_conflict {
+            return Err(Error::PathNotFound { path: path.clone() });
+        }
+
+        let root = self.tx_root(tx)?;
+        let jail = RootJail::new(&root)?;
+        let abs_path = jail.resolve(path)?;
+        let blobs = BlobStore::new(&self.data_dir)?;
+
+        match resolution {
+            Resolution::KeepMine => {
+                self.sync_manifest_and_base_to_host(raw_tx, path, &abs_path, &blobs)?;
+                self.clear_shadow_for_path(raw_tx, path)?;
+            }
+            Resolution::KeepAgent => {
+                self.sync_manifest_and_base_to_host(raw_tx, path, &abs_path, &blobs)?;
+            }
+            Resolution::KeepBoth => {
+                if let Ok(agent_bytes) = self.read(tx, path, ReadView::Shadow) {
+                    let sibling = self.next_available_agent_path(tx, &jail, path)?;
+                    self.sync_manifest_and_base_to_host(raw_tx, path, &abs_path, &blobs)?;
+                    self.clear_shadow_for_path(raw_tx, path)?;
+                    self.write_overlay_direct(tx, &sibling, &agent_bytes, &blobs)?;
+                } else {
+                    self.sync_manifest_and_base_to_host(raw_tx, path, &abs_path, &blobs)?;
+                    self.clear_shadow_for_path(raw_tx, path)?;
+                }
+            }
+        }
+
+        self.conn
+            .execute(
+                "DELETE FROM conflicts WHERE tx_id = ?1 AND rel_path = ?2",
+                params![raw_tx, path.as_str()],
+            )
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to delete resolved conflict for `{path}`: {e}"),
+            })?;
+
+        let remaining: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM conflicts WHERE tx_id = ?1",
+                [raw_tx],
+                |row| row.get(0),
+            )
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to count remaining conflicts: {e}"),
+            })?;
+
+        if remaining == 0 && self.transaction_state(tx)? == TxState::Conflict {
+            self.transition(tx, TxState::Running)?;
+        }
+
+        Ok(())
+    }
+
     /// Returns all conflicts recorded for transaction `tx`.
     pub fn conflicts(&self, tx: TxId) -> Result<Vec<Conflict>, Error> {
         self.transaction_state(tx)?;
@@ -870,6 +958,190 @@ impl Store {
         }
         Ok(map)
     }
+
+    fn sync_manifest_and_base_to_host(
+        &mut self,
+        raw_tx: i64,
+        path: &RelPath,
+        abs_path: &Path,
+        blobs: &BlobStore,
+    ) -> Result<(), Error> {
+        match fs::symlink_metadata(abs_path) {
+            Ok(meta) if meta.is_file() => {
+                let mut file = fs::File::open(abs_path).map_err(|e| Error::Engine {
+                    path: Some(path.clone()),
+                    message: format!("failed to open `{path}`: {e}"),
+                })?;
+                let (size, hash, is_sampled) =
+                    hash_open_file(&mut file, path, SAMPLED_HASH_THRESHOLD_BYTES)?;
+                let size_i64 = i64::try_from(size).unwrap_or(i64::MAX);
+                let is_sampled_i64 = i64::from(is_sampled);
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                    .and_then(|d| i64::try_from(d.as_nanos()).ok())
+                    .unwrap_or(0);
+
+                self.conn
+                    .execute(
+                        "INSERT INTO manifest (tx_id, rel_path, entry_kind, size, mtime_ns, mode, xxh3_128, is_sampled)
+                         VALUES (?1, ?2, 'file', ?3, ?4, NULL, ?5, ?6)
+                         ON CONFLICT(tx_id, rel_path) DO UPDATE SET
+                             entry_kind = 'file',
+                             size = excluded.size,
+                             mtime_ns = excluded.mtime_ns,
+                             xxh3_128 = excluded.xxh3_128,
+                             is_sampled = excluded.is_sampled",
+                        params![
+                            raw_tx,
+                            path.as_str(),
+                            size_i64,
+                            mtime_ns,
+                            hash.as_slice(),
+                            is_sampled_i64
+                        ],
+                    )
+                    .map_err(|e| Error::Engine {
+                        path: Some(path.clone()),
+                        message: format!("failed to sync manifest for `{path}`: {e}"),
+                    })?;
+
+                let blob_hash = blobs.put_file(abs_path)?;
+                self.conn
+                    .execute(
+                        "INSERT INTO base_blobs (tx_id, rel_path, blob_hash) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(tx_id, rel_path) DO UPDATE SET blob_hash = excluded.blob_hash",
+                        params![raw_tx, path.as_str(), blob_hash.as_bytes().as_slice()],
+                    )
+                    .map_err(|e| Error::Engine {
+                        path: Some(path.clone()),
+                        message: format!("failed to sync base_blobs for `{path}`: {e}"),
+                    })?;
+            }
+            Ok(_) | Err(_) => {
+                self.conn
+                    .execute(
+                        "DELETE FROM manifest WHERE tx_id = ?1 AND rel_path = ?2",
+                        params![raw_tx, path.as_str()],
+                    )
+                    .map_err(|e| Error::Engine {
+                        path: Some(path.clone()),
+                        message: format!("failed to delete manifest row for `{path}`: {e}"),
+                    })?;
+                self.conn
+                    .execute(
+                        "INSERT INTO base_blobs (tx_id, rel_path, blob_hash) VALUES (?1, ?2, NULL)
+                         ON CONFLICT(tx_id, rel_path) DO UPDATE SET blob_hash = NULL",
+                        params![raw_tx, path.as_str()],
+                    )
+                    .map_err(|e| Error::Engine {
+                        path: Some(path.clone()),
+                        message: format!("failed to clear base_blobs for `{path}`: {e}"),
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_shadow_for_path(&mut self, raw_tx: i64, path: &RelPath) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "DELETE FROM overlay WHERE tx_id = ?1 AND rel_path = ?2",
+                params![raw_tx, path.as_str()],
+            )
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to clear overlay for `{path}`: {e}"),
+            })?;
+        self.conn
+            .execute(
+                "DELETE FROM whiteouts WHERE tx_id = ?1 AND rel_path = ?2",
+                params![raw_tx, path.as_str()],
+            )
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to clear whiteouts for `{path}`: {e}"),
+            })?;
+        Ok(())
+    }
+
+    fn write_overlay_direct(
+        &mut self,
+        tx: TxId,
+        path: &RelPath,
+        contents: &[u8],
+        blobs: &BlobStore,
+    ) -> Result<(), Error> {
+        let raw_tx = raw_tx_id(tx)?;
+        let now = unix_timestamp_secs()?;
+        let new_hash = blobs.put_bytes(contents)?;
+
+        let db_tx = self.conn.transaction().map_err(|e| Error::Engine {
+            path: Some(path.clone()),
+            message: format!("failed to begin write transaction: {e}"),
+        })?;
+        let cp_id = append_checkpoint_row(&db_tx, raw_tx, None, now)?;
+        db_tx
+            .execute(
+                "INSERT INTO overlay (tx_id, checkpoint_id, rel_path, blob_hash, content, mode, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5)",
+                params![raw_tx, cp_id, path.as_str(), new_hash.as_bytes().as_slice(), now],
+            )
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to write overlay for `{path}`: {e}"),
+            })?;
+        set_head_checkpoint(&db_tx, raw_tx, cp_id, now)?;
+        db_tx.commit().map_err(|e| Error::Engine {
+            path: Some(path.clone()),
+            message: format!("failed to commit overlay write for `{path}`: {e}"),
+        })?;
+        Ok(())
+    }
+
+    fn next_available_agent_path(
+        &self,
+        tx: TxId,
+        jail: &RootJail,
+        path: &RelPath,
+    ) -> Result<RelPath, Error> {
+        let as_str = path.as_str();
+        let (dir_prefix, file_name) = match as_str.rsplit_once('/') {
+            Some((d, f)) => (Some(d), f),
+            None => (None, as_str),
+        };
+        let (stem, ext) = match file_name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s, Some(e)),
+            _ => (file_name, None),
+        };
+
+        for idx in 0_u32..1000 {
+            let suffix = if idx == 0 {
+                "dryrun-agent".to_owned()
+            } else {
+                format!("dryrun-agent-{idx}")
+            };
+            let candidate_name = match ext {
+                Some(e) => format!("{stem}.{suffix}.{e}"),
+                None => format!("{stem}.{suffix}"),
+            };
+            let candidate_str = match dir_prefix {
+                Some(d) => format!("{d}/{candidate_name}"),
+                None => candidate_name,
+            };
+            let candidate = RelPath::new(candidate_str)?;
+            let abs = jail.resolve(&candidate)?;
+            if !self.exists_in_shadow(tx, &candidate, &abs)? && !abs.exists() {
+                return Ok(candidate);
+            }
+        }
+
+        Err(Error::Engine {
+            path: Some(path.clone()),
+            message: format!("unable to allocate KeepBoth sibling path for `{path}`"),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1139,7 +1411,8 @@ fn parse_conflict_kind(raw: &str) -> Result<ConflictKind, Error> {
 mod tests {
     use crate::store::{Store, StoreConfig};
     use dryrun_api::{
-        Change, CheckpointId, ConflictKind, Error, ReadView, RelPath, Selection, TxState,
+        Change, CheckpointId, ConflictKind, Error, ReadView, RelPath, Resolution, Selection,
+        TxState,
     };
     use tempfile::TempDir;
 
@@ -1379,5 +1652,120 @@ mod tests {
         assert_eq!(conflicts[0].path, rel("data.txt"));
         assert_eq!(conflicts[0].kind, ConflictKind::ModifiedOnBoth);
         assert_eq!(store.transaction_state(tx), Ok(TxState::Conflict));
+    }
+
+    #[test]
+    fn resolves_conflicts_with_keep_mine_keep_agent_and_keep_both() {
+        // KeepMine: discards agent's change and keeps host's edit.
+        {
+            let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+            let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+            let target = workspace.path().join("note.txt");
+            std::fs::write(&target, b"v1").unwrap_or_else(|e| panic!("write: {e}"));
+
+            let mut store = Store::open(StoreConfig::new(data_dir.path()))
+                .unwrap_or_else(|e| panic!("open: {e}"));
+            let tx = store
+                .begin_at(workspace.path())
+                .unwrap_or_else(|e| panic!("begin: {e}"));
+            store
+                .write(tx, &rel("note.txt"), b"agent-v2")
+                .unwrap_or_else(|e| panic!("write shadow: {e}"));
+
+            std::fs::write(&target, b"host-v2").unwrap_or_else(|e| panic!("host edit: {e}"));
+            let (guard, conflicts) = store
+                .preflight(tx, &Selection::All)
+                .unwrap_or_else(|e| panic!("preflight: {e}"));
+            assert_eq!(conflicts.len(), 1);
+            drop(guard);
+
+            store
+                .resolve(tx, &rel("note.txt"), Resolution::KeepMine)
+                .unwrap_or_else(|e| panic!("resolve KeepMine: {e}"));
+            assert_eq!(store.transaction_state(tx), Ok(TxState::Running));
+            assert_eq!(store.changes(tx), Ok(Vec::new()));
+            assert_eq!(
+                store.read(tx, &rel("note.txt"), ReadView::Shadow),
+                Ok(b"host-v2".to_vec())
+            );
+        }
+
+        // KeepAgent: keeps agent's shadow change and clears conflict for preflight.
+        {
+            let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+            let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+            let target = workspace.path().join("note.txt");
+            std::fs::write(&target, b"v1").unwrap_or_else(|e| panic!("write: {e}"));
+
+            let mut store = Store::open(StoreConfig::new(data_dir.path()))
+                .unwrap_or_else(|e| panic!("open: {e}"));
+            let tx = store
+                .begin_at(workspace.path())
+                .unwrap_or_else(|e| panic!("begin: {e}"));
+            store
+                .write(tx, &rel("note.txt"), b"agent-v2")
+                .unwrap_or_else(|e| panic!("write shadow: {e}"));
+
+            std::fs::write(&target, b"host-v2").unwrap_or_else(|e| panic!("host edit: {e}"));
+            let (guard, _) = store
+                .preflight(tx, &Selection::All)
+                .unwrap_or_else(|e| panic!("preflight: {e}"));
+            drop(guard);
+
+            store
+                .resolve(tx, &rel("note.txt"), Resolution::KeepAgent)
+                .unwrap_or_else(|e| panic!("resolve KeepAgent: {e}"));
+            assert_eq!(store.transaction_state(tx), Ok(TxState::Running));
+            assert_eq!(
+                store.read(tx, &rel("note.txt"), ReadView::Shadow),
+                Ok(b"agent-v2".to_vec())
+            );
+            let (_guard, remaining) = store
+                .preflight(tx, &Selection::All)
+                .unwrap_or_else(|e| panic!("re-preflight: {e}"));
+            assert!(remaining.is_empty());
+        }
+
+        // KeepBoth: keeps host file at note.txt and saves agent's version as sibling.
+        {
+            let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+            let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+            let target = workspace.path().join("note.txt");
+            std::fs::write(&target, b"v1").unwrap_or_else(|e| panic!("write: {e}"));
+
+            let mut store = Store::open(StoreConfig::new(data_dir.path()))
+                .unwrap_or_else(|e| panic!("open: {e}"));
+            let tx = store
+                .begin_at(workspace.path())
+                .unwrap_or_else(|e| panic!("begin: {e}"));
+            store
+                .write(tx, &rel("note.txt"), b"agent-v2")
+                .unwrap_or_else(|e| panic!("write shadow: {e}"));
+
+            std::fs::write(&target, b"host-v2").unwrap_or_else(|e| panic!("host edit: {e}"));
+            let (guard, _) = store
+                .preflight(tx, &Selection::All)
+                .unwrap_or_else(|e| panic!("preflight: {e}"));
+            drop(guard);
+
+            store
+                .resolve(tx, &rel("note.txt"), Resolution::KeepBoth)
+                .unwrap_or_else(|e| panic!("resolve KeepBoth: {e}"));
+            assert_eq!(store.transaction_state(tx), Ok(TxState::Running));
+            assert_eq!(
+                store.read(tx, &rel("note.txt"), ReadView::Shadow),
+                Ok(b"host-v2".to_vec())
+            );
+            assert_eq!(
+                store.read(tx, &rel("note.dryrun-agent.txt"), ReadView::Shadow),
+                Ok(b"agent-v2".to_vec())
+            );
+            assert_eq!(
+                store.changes(tx),
+                Ok(vec![Change::Added {
+                    path: rel("note.dryrun-agent.txt")
+                }])
+            );
+        }
     }
 }
