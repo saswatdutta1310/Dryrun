@@ -147,6 +147,10 @@ pub fn run_with_io(
                 write_help(output).map_err(io_err)?;
                 return Ok(());
             }
+            "-V" | "--version" => {
+                writeln!(output, "dryrun {}", env!("CARGO_PKG_VERSION")).map_err(io_err)?;
+                return Ok(());
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::new(
                     format!("Unknown flag '{other}'."),
@@ -396,12 +400,13 @@ fn build_selection(
     Ok(Selection::Paths(selected))
 }
 
-fn write_help(output: &mut dyn Write) -> std::io::Result<()> {
+/// Writes CLI help text to `output`.
+pub fn write_help(output: &mut dyn Write) -> std::io::Result<()> {
     writeln!(
         output,
         "dryrun — shadow workspace transaction CLI\n\
          Commands: begin, status, write, rm, mv, preview, commit, resolve, rollback, undo, history\n\
-         Flags: --tx <id>, --only <path>, --exclude <path>, --yes, --json, --no-color"
+         Flags: --root <dir>, --data-dir <dir>, --tx <id>, --only <path>, --exclude <path>, --yes, --json, --no-color, --help, --version"
     )
 }
 

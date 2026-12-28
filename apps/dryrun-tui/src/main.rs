@@ -5,10 +5,21 @@ use std::process;
 
 use dryrun_core::shadow::WorkspaceEngine;
 use dryrun_core::{StoreConfig, default_data_dir};
+use dryrun_tui::cli::write_help;
 use dryrun_tui::{CliError, OutputConfig, run_with_io};
 
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
+
+    if raw_args.iter().any(|a| a == "-h" || a == "--help") {
+        let _ = write_help(&mut io::stdout());
+        return;
+    }
+    if raw_args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("dryrun {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     let config = OutputConfig::from_args_and_env(&raw_args);
 
     let (root, data_dir, forwarded_args) = match extract_engine_flags(&raw_args) {

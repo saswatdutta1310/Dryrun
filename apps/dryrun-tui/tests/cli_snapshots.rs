@@ -178,3 +178,21 @@ fn snapshots_json_outputs_and_actionable_errors() -> Result<(), CliError> {
     let _ = fs::remove_dir_all(root.parent().unwrap_or(&root));
     Ok(())
 }
+
+#[test]
+fn help_and_version_exit_zero_without_opening_data_dir() {
+    let bin = env!("CARGO_BIN_EXE_dryrun");
+    let non_existent_data = PathBuf::from("/nonexistent/dryrun-should-not-create/data");
+
+    for flag in ["--help", "-h", "--version", "-V"] {
+        let out = std::process::Command::new(bin)
+            .args([flag, "--data-dir"])
+            .arg(&non_existent_data)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run dryrun {flag}: {e}"));
+        assert!(out.status.success(), "expected exit 0 for {flag}");
+        assert!(!non_existent_data.exists());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.trim().is_empty());
+    }
+}
