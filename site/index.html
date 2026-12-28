@@ -50,9 +50,10 @@
           <p class="hero__eyebrow">shadow workspace · local-first · open source</p>
           <h1 class="hero__title">Preview every agent edit before it lands.</h1>
           <p class="hero__subtitle">
-            Dryrun runs AI tasks in an isolated shadow copy of your folder. Inspect text,
-            spreadsheet, and PDF diffs, catch leaked secrets, commit only what you approve,
-            and undo any change.
+            Connect your own AI agent via <code>dryrun-mcp</code> so every edit runs in an
+            isolated shadow copy of your folder. Inspect text, spreadsheet, and PDF diffs, catch
+            leaked secrets, commit only what you approve, and undo any change. Only edits made
+            through Dryrun tools are protected.
           </p>
 
           <div class="install-box" role="region" aria-label="Install Dryrun">
@@ -96,10 +97,10 @@
         <div class="container">
           <div class="section__head">
             <p class="section__kicker">Workflow</p>
-            <h2 class="section__title">Task, preview, approve, undo.</h2>
+            <h2 class="section__title">Stage via MCP, preview, approve, undo.</h2>
             <p class="section__desc">
-              Every run stays inside a shadow workspace until you inspect the review card and
-              choose which files to apply.
+              Every edit made through Dryrun tools stays inside a shadow workspace until you
+              inspect the review card and choose which files to apply.
             </p>
           </div>
 
@@ -142,12 +143,12 @@
                 <p class="product-card__kicker">01 · Terminal</p>
                 <h3 class="product-card__title">Terminal TUI &amp; CLI</h3>
                 <p class="product-card__desc">
-                  Run <code>dryrun</code> with no arguments for an interactive terminal view to type
-                  tasks, watch progress, toggle files with Space, commit with c, or rewind with r.
+                  Run <code>dryrun</code> with no arguments for an interactive review screen to
+                  inspect staged changes, toggle files with Space, commit with c, or rewind with r.
                 </p>
               </div>
               <pre class="product-card__cmd"><code>dryrun
-dryrun run "reconcile Q1_Expenses.xlsx"</code></pre>
+dryrun preview --tx tx-1</code></pre>
             </article>
 
             <article class="product-card">
@@ -167,8 +168,9 @@ dryrun run "reconcile Q1_Expenses.xlsx"</code></pre>
                 <p class="product-card__kicker">03 · MCP</p>
                 <h3 class="product-card__title">MCP Server</h3>
                 <p class="product-card__desc">
-                  Connect AI clients over stdio to shadow_begin, shadow_read, shadow_write,
-                  shadow_delete, shadow_rename, shadow_preview, and shadow_undo.
+                  Connect your own AI agent over stdio to <code>begin</code>, <code>list</code>,
+                  <code>read</code>, <code>write</code>, <code>delete</code>, <code>rename</code>,
+                  and <code>preview</code>—never auto-commit.
                 </p>
               </div>
               <pre class="product-card__cmd"><code>dryrun-mcp --root /path/to/folder</code></pre>
@@ -183,15 +185,15 @@ dryrun run "reconcile Q1_Expenses.xlsx"</code></pre>
             <p class="section__kicker">Get Started</p>
             <h2 class="section__title">Up and running in three steps.</h2>
             <p class="section__desc">
-              Configure your OpenAI-compatible provider key or local endpoint, then preview any
-              folder safely.
+              Install <code>dryrun</code> and <code>dryrun-mcp</code>, connect your own agent, and
+              review every change before it touches disk.
             </p>
           </div>
 
           <div class="steps-grid">
             <div class="step-card">
               <span class="step-card__num">01</span>
-              <h3 class="step-card__title">Install Dryrun</h3>
+              <h3 class="step-card__title">Install dryrun &amp; dryrun-mcp</h3>
               <p class="step-card__desc">
                 Download the verified release archive for macOS, Linux, or Windows into your user
                 directory without admin rights.
@@ -201,24 +203,23 @@ dryrun run "reconcile Q1_Expenses.xlsx"</code></pre>
 
             <div class="step-card">
               <span class="step-card__num">02</span>
-              <h3 class="step-card__title">Run a task to preview</h3>
+              <h3 class="step-card__title">Connect your own agent</h3>
               <p class="step-card__desc">
-                Open the TUI or run a one-shot task. Edits execute in an isolated shadow copy and
-                always stop at preview.
+                Point your MCP-compatible AI client at <code>dryrun-mcp</code>. Only edits made
+                through Dryrun tools are isolated in the shadow workspace.
               </p>
-              <pre class="product-card__cmd"><code>export OPENAI_API_KEY="..."
-dryrun run "organize receipts"</code></pre>
+              <pre class="product-card__cmd"><code>dryrun-mcp --root /path/to/folder</code></pre>
             </div>
 
             <div class="step-card">
               <span class="step-card__num">03</span>
-              <h3 class="step-card__title">Commit or undo</h3>
+              <h3 class="step-card__title">Review, commit, or undo</h3>
               <p class="step-card__desc">
-                Inspect diffs and risk flags, approve selected files, or generate an inverse undo
-                transaction if you change your mind.
+                Inspect diffs and risk flags in <code>dryrun</code>, <code>dryrun web</code>, or
+                the CLI, approve selected files, or undo any commit later.
               </p>
-              <pre class="product-card__cmd"><code>dryrun commit --tx tx-1
-dryrun undo tx-1</code></pre>
+              <pre class="product-card__cmd"><code>dryrun preview --tx tx-1
+dryrun commit --tx tx-1</code></pre>
             </div>
           </div>
         </div>
@@ -246,10 +247,10 @@ dryrun undo tx-1</code></pre>
             <div class="detail-panel">
               <h3 class="detail-panel__title">Safety limits</h3>
               <ul class="detail-list">
+                <li>Only edits made through Dryrun tools (<code>dryrun-mcp</code> or <code>dryrun</code> CLI) are protected; direct filesystem edits are not intercepted.</li>
                 <li>Workspace root jail blocks path traversal, absolute paths, and symlink escapes outside your folder.</li>
-                <li>Shadow agent has file tools only—no shell execution, no network tools, and no auto-commit capability.</li>
+                <li>MCP server exposes shadow-only file tools—no shell execution, no network tools, and no commit or undo tools.</li>
                 <li>Automatic risk flags for many deletions, large rewrites, replaced spreadsheet formulas, and likely secrets (redacted in output).</li>
-                <li>Agent step and token caps stop runaway loops in preview rather than discarding work.</li>
                 <li>Local web server binds <code>127.0.0.1</code> only, checks <code>Host</code> and <code>Origin</code>, and enforces a strict CSP.</li>
               </ul>
             </div>

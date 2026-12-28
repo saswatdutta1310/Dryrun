@@ -5,7 +5,9 @@
 [![CI](https://github.com/saswatdutta1310/Dryrun/actions/workflows/ci.yml/badge.svg)](https://github.com/saswatdutta1310/Dryrun/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-Dryrun lets its built-in AI agent, an MCP client, or explicit `dryrun` file commands edit an isolated **shadow copy** of your folder first. You inspect a review card with every changed text line, spreadsheet cell/formula, PDF page, and automatic safety warning. Nothing in your real folder changes until you explicitly approve it, and any committed change can be undone.
+Dryrun lets your own AI agent (connected over MCP via `dryrun-mcp`) or explicit `dryrun` file commands edit an isolated **shadow copy** of your folder first. You inspect a review card with every changed text line, spreadsheet cell/formula, PDF page, and automatic safety warning. Nothing in your real folder changes until you explicitly approve it, and any committed change can be undone.
+
+> **Important:** Only edits made through Dryrun tools (`dryrun-mcp` or `dryrun` CLI) are protected by the shadow workspace. Direct filesystem edits by other tools or shell commands are not intercepted.
 
 ---
 
@@ -14,10 +16,9 @@ Dryrun lets its built-in AI agent, an MCP client, or explicit `dryrun` file comm
 - [One-line install](#one-line-install)
 - [60-second demo](#60-second-demo)
 - [Using Dryrun](#using-dryrun)
-  - [AI provider setup](#ai-provider-setup)
+  - [Connect your own agent (MCP)](#connect-your-own-agent-mcp)
   - [Terminal TUI & CLI](#terminal-tui--cli)
   - [Local web interface](#local-web-interface)
-  - [MCP server](#mcp-server)
 - [Architecture](#architecture)
   - [Workspace layout](#workspace-layout)
   - [Transaction lifecycle & crash recovery](#transaction-lifecycle--crash-recovery)
@@ -108,41 +109,30 @@ Try Dryrun right now in a practice folder—no AI API key required:
 
 ## Using Dryrun
 
-### AI provider setup
+### Connect your own agent (MCP)
 
-Dryrun works with OpenAI or any OpenAI-compatible local model server (such as Ollama, LM Studio, or vLLM).
+Install both `dryrun` and `dryrun-mcp` (included in the one-line installer and release archives), connect your own AI agent or MCP client to `dryrun-mcp`, and then review and commit staged changes in `dryrun` or `dryrun web`:
 
 ```sh
-# Option A: OpenAI
-export OPENAI_API_KEY="sk-..."
-
-# Option B: Local OpenAI-compatible server (no API key required)
-export DRYRUN_BASE_URL="http://localhost:11434/v1"
-export DRYRUN_MODEL="llama3.2"
+dryrun-mcp --root /path/to/folder
 ```
 
-Environment variables:
+The MCP server exposes shadow-only tools (`begin`, `list`, `read`, `write`, `delete`, `rename`, `preview`) and intentionally omits `commit`, `resolve`, and `undo` so a human must review and approve changes. Only edits made through Dryrun tools are protected.
 
-| Variable | Purpose | Default |
-| :--- | :--- | :--- |
-| `OPENAI_API_KEY` | API key for OpenAI or compatible hosted endpoints | — |
-| `DRYRUN_BASE_URL` / `OPENAI_BASE_URL` | Base URL for an OpenAI-compatible server | OpenAI hosted API |
-| `DRYRUN_MODEL` / `OPENAI_MODEL` | Model identifier (overridden by `--model`) | `gpt-4o-mini` |
-| `NO_COLOR` | Disable ANSI colors in terminal output | Unset |
+> **Optional built-in agent:** Dryrun ships without a built-in AI model by default. If building from source and you want the legacy built-in agent (`dryrun run`), enable `--features agent` on `dryrun-tui`.
 
 ### Terminal TUI & CLI
 
-- **Interactive TUI:** Run `dryrun` with no arguments inside any folder. Type a task, watch live progress, press `Space` to select or deselect files, `c` to commit, or `r` to rewind.
-- **One-shot task:** Run an AI task directly from the command line. Execution always stops at `preview` without touching your real folder:
+- **Interactive TUI:** Run `dryrun` with no arguments inside any folder to review staged transactions, press `Space` to select or deselect files, `c` to commit, `r` to rewind, `g` to refresh, or `u` to undo the latest committed transaction.
+- **CLI review & commit workflow:**
 
   ```sh
-  dryrun run "reconcile Q1_Expenses.xlsx and summarize changes"
   dryrun preview
   dryrun commit --tx tx-1 --only Q1_Expenses.xlsx
   ```
 
-- **CLI commands:** `run "<task>"`, `web`, `begin`, `status`, `write`, `rm`, `mv`, `preview`, `commit`, `resolve`, `rollback`, `undo`, `history`
-- **Common flags:** `--root <dir>`, `--data-dir <dir>`, `--model <name>`, `--tx <id>`, `--only <path>`, `--exclude <path>`, `--keep-mine`, `--keep-agent`, `--keep-both`, `--yes` (`-y`), `--json`, `--no-color`, `--help`, `--version`
+- **CLI commands:** `web`, `begin`, `status`, `write`, `rm`, `mv`, `preview`, `commit`, `resolve`, `rollback`, `undo`, `history`
+- **Common flags:** `--root <dir>`, `--data-dir <dir>`, `--tx <id>`, `--only <path>`, `--exclude <path>`, `--keep-mine`, `--keep-agent`, `--keep-both`, `--yes` (`-y`), `--json`, `--no-color`, `--help`, `--version`
 
 ### Local web interface
 
@@ -152,20 +142,10 @@ Start the embedded local web UI:
 dryrun web
 ```
 
-Dryrun binds to `127.0.0.1` on an available port and opens `http://127.0.0.1:<port>/?token=...` in your browser. From the web UI you can submit tasks, inspect diffs and risk flags, commit selected files, roll back, or undo previous transactions.
+Dryrun binds to `127.0.0.1` on an available port and opens `http://127.0.0.1:<port>/?token=...` in your browser. From the web UI you can inspect diffs and risk flags for staged transactions, commit selected files, roll back, or undo previous transactions.
 
 - `--port <n>`: Bind a specific localhost port
 - `--no-open`: Print a one-time authenticated link to the terminal (never to logs) without launching a browser
-
-### MCP server
-
-Connect MCP-compatible AI clients over stdio using `dryrun-mcp`:
-
-```sh
-dryrun-mcp --root /path/to/folder
-```
-
-The MCP server exposes shadow-only tools (`shadow_begin`, `shadow_read`, `shadow_write`, `shadow_delete`, `shadow_rename`, `shadow_preview`, `shadow_undo`) and intentionally omits commit and conflict-resolution tools so a human must review and approve changes.
 
 ---
 
@@ -248,6 +228,7 @@ Everything listed below is covered by automated tests in this repository:
 
 ## Honest limits
 
+- **Only edits made through Dryrun tools are protected:** Dryrun isolates operations invoked through `dryrun-mcp` or the `dryrun` CLI. If an external agent or process edits files directly on disk outside Dryrun tools, those edits bypass the shadow workspace.
 - **Commit is crash-recoverable, not instantaneous:** Operating systems do not provide a single atomic syscall to update multiple files at once. During `commit`, Dryrun stages files in `.dryrun_stage/`, fsyncs them, writes a write-ahead journal (`tx_journal.json`) in `.dryrun_undo/`, backs up originals, and then applies the changes (`Staged` → `BackingUp` → `Applying` → `Committed`). If power is lost or the process crashes mid-commit, partial state can exist on disk until Dryrun reopens the workspace and recovers to either the complete old state or the complete new state (tested via injected crash failpoints in `dryrun-core`).
 - **File locks have platform limits:** On macOS and Linux, Dryrun uses `flock`, which is advisory—other applications that ignore `flock` are not prevented by the OS kernel from editing a file. On POSIX, tests cover `flock` contention, Microsoft Office (`~$<name>`) and LibreOffice (`.~lock.<name>#`) lock-file detection, and preflight re-hashing of held file handles. On Windows, sorted lock acquisition is tested, whereas external Windows lock contention is not covered by automated tests, and the file lock is released just before the file is moved, so another program could change the file in that moment.
 - **Local staging and undo folders remain in the working folder:** Dryrun leaves `.dryrun_stage` and `.dryrun_undo` folders inside the working folder, and undo copies can contain private data. Add both `.dryrun_stage/` and `.dryrun_undo/` to `.gitignore` so they are not accidentally committed.

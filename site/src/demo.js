@@ -2,9 +2,9 @@ const STAGES = [
   {
     id: "task",
     step: "01",
-    label: "Task",
+    label: "Stage (MCP)",
     badge: "RUNNING · tx-1",
-    caption: "Edits run in an isolated shadow copy. Real files stay untouched.",
+    caption: "Your agent edits an isolated shadow copy via dryrun-mcp. Real files stay untouched.",
   },
   {
     id: "preview",
@@ -34,20 +34,20 @@ function renderStageBody(stageId) {
     return `
       <div class="demo-panel-grid">
         <div class="demo-card">
-          <div class="demo-card__label">Task prompt</div>
-          <div class="demo-prompt">Organize receipts by vendor, update notes.txt, and reconcile Q1_Expenses.xlsx.</div>
+          <div class="demo-card__label">Connected agent (dryrun-mcp)</div>
+          <div class="demo-prompt">Your MCP client stages changes to receipts, notes.txt, and Q1_Expenses.xlsx without touching disk.</div>
           <div class="demo-meta-row">
             <span class="demo-pill demo-pill--accent">Shadow workspace: active</span>
             <span class="demo-pill">Real folder: untouched</span>
           </div>
         </div>
         <div class="demo-card">
-          <div class="demo-card__label">Agent progress</div>
+          <div class="demo-card__label">MCP tool activity</div>
           <ul class="demo-steps">
-            <li class="is-done">Opened transaction tx-1</li>
-            <li class="is-done">Moved café_receipt.pdf → receipts/2025-01_cafe.pdf</li>
-            <li class="is-done">Updated notes.txt (+2/-1 lines)</li>
-            <li class="is-active">Building review card and scanning for secrets…</li>
+            <li class="is-done">begin → opened transaction tx-1</li>
+            <li class="is-done">rename → café_receipt.pdf → receipts/2025-01_cafe.pdf</li>
+            <li class="is-done">write → updated notes.txt (+2/-1 lines)</li>
+            <li class="is-active">preview → building review card and scanning for secrets…</li>
           </ul>
         </div>
       </div>

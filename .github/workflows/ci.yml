@@ -40,5 +40,11 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --no-fail-fast
 
+      - name: Run clippy (agent feature)
+        run: cargo clippy -p dryrun-web -p dryrun-tui --features agent --all-targets -- -D warnings
+
+      - name: Run tests (agent feature)
+        run: cargo test -p dryrun-web -p dryrun-tui --features agent --no-fail-fast
+
       - name: Run crash recovery tests
         run: cargo test -p dryrun-core --features failpoints --no-fail-fast
