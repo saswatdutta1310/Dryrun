@@ -14,7 +14,8 @@ use crate::blob::{BlobHash, BlobStore};
 use crate::failpoint;
 use crate::jail::RootJail;
 use crate::journal::{
-    JournalOp, JournalPhase, fsync_dir, stage_and_write_journal, write_journal_atomic,
+    JournalOp, JournalPhase, fsync_dir, read_journal, stage_and_write_journal, tx_journal_path,
+    tx_undo_dir, write_journal_atomic,
 };
 use crate::lock::{LockGuard, acquire_locks};
 use crate::manifest::{EntryKind, SAMPLED_HASH_THRESHOLD_BYTES, hash_open_file};
@@ -667,6 +668,77 @@ impl Store {
             skipped,
             conflicts: Vec::new(),
         })
+    }
+
+    /// Creates a new inverse transaction from the saved originals of committed `tx`.
+    ///
+    /// The returned transaction is in `RUNNING` (or `CONFLICT`) state so the user
+    /// can preview changes, resolve any conflicts, and commit or roll back.
+    pub fn undo(&mut self, tx: TxId) -> Result<TxId, Error> {
+        let state = self.transaction_state(tx)?;
+        if state != TxState::Committed {
+            return Err(Error::InvalidState {
+                id: tx,
+                state,
+                expected: "COMMITTED",
+            });
+        }
+
+        let root = self.tx_root(tx)?;
+        let journal_path = tx_journal_path(&root, tx);
+        let journal = read_journal(&journal_path)?;
+        let undo_dir = tx_undo_dir(&root, tx);
+
+        let undo_tx = self.begin_at(&root)?;
+
+        for op in &journal.ops {
+            match op {
+                JournalOp::Write {
+                    path,
+                    existed_before: false,
+                    ..
+                } => {
+                    let rel = RelPath::new(path.clone())?;
+                    self.delete(undo_tx, &rel)?;
+                }
+                JournalOp::Write {
+                    path,
+                    existed_before: true,
+                    undo_rel: Some(undo_rel),
+                    ..
+                }
+                | JournalOp::Delete { path, undo_rel } => {
+                    let rel = RelPath::new(path.clone())?;
+                    let orig_bytes =
+                        fs::read(undo_dir.join(undo_rel)).map_err(|e| Error::Engine {
+                            path: Some(rel.clone()),
+                            message: format!("failed to read saved original for `{rel}`: {e}"),
+                        })?;
+                    self.write(undo_tx, &rel, &orig_bytes)?;
+                }
+                JournalOp::Write { .. } => {}
+                JournalOp::Rename {
+                    from,
+                    to,
+                    to_existed_before,
+                    undo_to_rel,
+                    ..
+                } => {
+                    let from_rel = RelPath::new(from.clone())?;
+                    let to_rel = RelPath::new(to.clone())?;
+                    self.rename(undo_tx, &to_rel, &from_rel)?;
+                    if *to_existed_before && let Some(u_to) = undo_to_rel {
+                        let orig_to = fs::read(undo_dir.join(u_to)).map_err(|e| Error::Engine {
+                            path: Some(to_rel.clone()),
+                            message: format!("failed to read saved original for `{to_rel}`: {e}"),
+                        })?;
+                        self.write(undo_tx, &to_rel, &orig_to)?;
+                    }
+                }
+            }
+        }
+
+        Ok(undo_tx)
     }
 
     /// Returns all conflicts recorded for transaction `tx`.
@@ -2099,5 +2171,90 @@ mod tests {
                 .unwrap_or_else(|e| panic!("read unselected: {e}")),
             b"stay-old"
         );
+    }
+
+    #[test]
+    fn undo_creates_inverse_transaction_and_restores_all_original_files() {
+        let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        std::fs::write(workspace.path().join("mod.txt"), b"orig-mod")
+            .unwrap_or_else(|e| panic!("write mod: {e}"));
+        std::fs::write(workspace.path().join("del.txt"), b"orig-del")
+            .unwrap_or_else(|e| panic!("write del: {e}"));
+        std::fs::write(workspace.path().join("ren_a.txt"), b"orig-ren")
+            .unwrap_or_else(|e| panic!("write ren_a: {e}"));
+
+        let mut store =
+            Store::open(StoreConfig::new(data_dir.path())).unwrap_or_else(|e| panic!("open: {e}"));
+        let tx = store
+            .begin_at(workspace.path())
+            .unwrap_or_else(|e| panic!("begin: {e}"));
+
+        store
+            .write(tx, &rel("mod.txt"), b"new-mod")
+            .unwrap_or_else(|e| panic!("write mod: {e}"));
+        store
+            .write(tx, &rel("add.txt"), b"new-add")
+            .unwrap_or_else(|e| panic!("write add: {e}"));
+        store
+            .delete(tx, &rel("del.txt"))
+            .unwrap_or_else(|e| panic!("delete del: {e}"));
+        store
+            .rename(tx, &rel("ren_a.txt"), &rel("ren_b.txt"))
+            .unwrap_or_else(|e| panic!("rename: {e}"));
+
+        store
+            .commit(tx, &Selection::All)
+            .unwrap_or_else(|e| panic!("commit: {e}"));
+
+        let undo_tx = store.undo(tx).unwrap_or_else(|e| panic!("undo: {e}"));
+        assert_ne!(undo_tx, tx);
+        assert_eq!(store.transaction_state(undo_tx), Ok(TxState::Running));
+
+        let undo_changes = store
+            .changes(undo_tx)
+            .unwrap_or_else(|e| panic!("undo changes: {e}"));
+        assert_eq!(
+            undo_changes,
+            vec![
+                Change::Deleted {
+                    path: rel("add.txt")
+                },
+                Change::Added {
+                    path: rel("del.txt")
+                },
+                Change::Modified {
+                    path: rel("mod.txt")
+                },
+                Change::Renamed {
+                    from: rel("ren_b.txt"),
+                    to: rel("ren_a.txt"),
+                },
+            ]
+        );
+
+        let report = store
+            .commit(undo_tx, &Selection::All)
+            .unwrap_or_else(|e| panic!("commit undo: {e}"));
+        assert!(report.conflicts.is_empty());
+        assert_eq!(store.transaction_state(undo_tx), Ok(TxState::Committed));
+
+        assert_eq!(
+            std::fs::read(workspace.path().join("mod.txt"))
+                .unwrap_or_else(|e| panic!("read mod: {e}")),
+            b"orig-mod"
+        );
+        assert_eq!(
+            std::fs::read(workspace.path().join("del.txt"))
+                .unwrap_or_else(|e| panic!("read del: {e}")),
+            b"orig-del"
+        );
+        assert_eq!(
+            std::fs::read(workspace.path().join("ren_a.txt"))
+                .unwrap_or_else(|e| panic!("read ren_a: {e}")),
+            b"orig-ren"
+        );
+        assert!(!workspace.path().join("add.txt").exists());
+        assert!(!workspace.path().join("ren_b.txt").exists());
     }
 }
