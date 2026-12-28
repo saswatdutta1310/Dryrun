@@ -7,7 +7,8 @@ use std::io::{BufRead, Write};
 use dryrun_api::{Error, RelPath, Resolution, Selection, ShadowEngine, TxId};
 
 use crate::render::{
-    format_engine_error, render_begin, render_commit_report, render_history, render_status,
+    build_review_card, format_engine_error, render_begin, render_commit_report, render_history,
+    render_review_card, render_status,
 };
 
 /// Output formatting configuration.
@@ -202,13 +203,8 @@ pub fn run_with_io(
         }
         "preview" => {
             let tx = resolve_tx(engine, tx_override)?;
-            let changes = engine.changes(tx)?;
-            writeln!(
-                output,
-                "[PREVIEW] {tx}: {} pending change(s).",
-                changes.len()
-            )
-            .map_err(io_err)?;
+            let card = build_review_card(engine, tx)?;
+            write!(output, "{}", render_review_card(&card, &config)).map_err(io_err)?;
         }
         "commit" => {
             let tx = resolve_tx(engine, tx_override)?;
@@ -221,6 +217,8 @@ pub fn run_with_io(
                         "Re-run with '--yes' after reviewing 'dryrun preview --json'.",
                     ));
                 }
+                let card = build_review_card(engine, tx)?;
+                write!(output, "{}", render_review_card(&card, &config)).map_err(io_err)?;
                 write!(output, "Commit changes for {tx}? [y/N]: ").map_err(io_err)?;
                 output.flush().map_err(io_err)?;
                 let mut answer = String::new();

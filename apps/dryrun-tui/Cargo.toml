@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 dryrun-api = { path = "../../crates/dryrun-api" }
+dryrun-diff = { path = "../../crates/dryrun-diff" }
 
 [lints]
 workspace = true
