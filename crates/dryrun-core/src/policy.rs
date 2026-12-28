@@ -7,6 +7,16 @@ const BLOCKED_SEGMENTS: &[&str] = &[
     ".dryrun",
     ".dryrun_stage",
     ".dryrun_undo",
+    ".npmrc",
+    ".netrc",
+    ".pypirc",
+    ".aws",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "id_ed25519_sk",
+    "id_ecdsa_sk",
 ];
 
 /// Returns `true` if `rel` targets a sensitive file or directory, matched case-insensitively.
@@ -17,6 +27,12 @@ pub fn is_sensitive_path(rel: &RelPath) -> bool {
     for segment in rel.as_str().split('/') {
         let lower = segment.to_lowercase();
         if BLOCKED_SEGMENTS.contains(&lower.as_str()) {
+            return true;
+        }
+        if lower.starts_with(".env") && lower != ".env.example" {
+            return true;
+        }
+        if lower.ends_with(".pem") {
             return true;
         }
         if prev_was_git && lower == "hooks" {
@@ -92,6 +108,41 @@ mod tests {
             let r = rel(path);
             assert!(!is_sensitive_path(&r), "expected `{path}` to be allowed");
             assert!(ensure_not_sensitive(&r).is_ok());
+        }
+    }
+
+    #[test]
+    fn blocks_env_variants_ssh_keys_pem_rc_files_and_aws_while_allowing_env_example() {
+        let blocked = [
+            ".env.local",
+            ".env.production",
+            "app/.ENV.dev",
+            "id_rsa",
+            "keys/id_ed25519",
+            "keys/id_ecdsa",
+            "keys/id_dsa",
+            "keys/id_ed25519_sk",
+            "keys/id_ecdsa_sk",
+            "certs/server.pem",
+            "TLS/CA.PEM",
+            ".npmrc",
+            "sub/.NPMRC",
+            ".netrc",
+            ".pypirc",
+            ".aws",
+            ".aws/credentials",
+            ".AWS/config",
+        ];
+
+        for path in blocked {
+            let r = rel(path);
+            assert!(is_sensitive_path(&r), "expected `{path}` to be blocked");
+            assert!(ensure_not_sensitive(&r).is_err());
+        }
+
+        for allowed in [".env.example", "config/.ENV.EXAMPLE", "keys/id_ed25519.pub"] {
+            let r = rel(allowed);
+            assert!(!is_sensitive_path(&r), "expected `{allowed}` to be allowed");
         }
     }
 }
