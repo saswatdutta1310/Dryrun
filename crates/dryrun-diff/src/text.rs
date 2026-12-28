@@ -1,5 +1,7 @@
 //! Line-level diffing for UTF-8 text byte slices.
 
+use crate::binary::{BinaryKind, detect_binary_kind};
+
 /// Classification of a single line within a [`TextHunk`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineChangeKind {
@@ -57,9 +59,11 @@ impl TextDiff {
     }
 }
 
-/// Returns `true` if `bytes` is valid UTF-8 without NUL bytes.
+/// Returns `true` if `bytes` is valid UTF-8 without NUL bytes and not a known binary format.
 pub fn is_text_bytes(bytes: &[u8]) -> bool {
-    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+    !bytes.contains(&0)
+        && std::str::from_utf8(bytes).is_ok()
+        && detect_binary_kind(bytes) == BinaryKind::Unknown
 }
 
 /// Computes a structured line diff between `old` and `new` with 3 lines of context.

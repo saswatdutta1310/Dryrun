@@ -3,7 +3,43 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::text::{TextDiff, diff_text_bytes};
+use crate::binary::{
+    BinaryFileInfo, BinaryKind, BinarySummary, detect_binary_kind, summarize_binary_change,
+};
+use crate::text::{TextDiff, diff_text_bytes, is_text_bytes};
+
+/// High-level classification of a file's content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    /// Valid UTF-8 text without NUL bytes.
+    Text,
+    /// Binary data with a detected format.
+    Binary(BinaryKind),
+}
+
+/// Size and type summary of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileInfo {
+    /// Whether the file is text or a specific binary format.
+    pub kind: FileKind,
+    /// File length in bytes.
+    pub size: usize,
+}
+
+impl FileInfo {
+    /// Classifies `bytes` as text or binary with its byte length.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let kind = if is_text_bytes(bytes) {
+            FileKind::Text
+        } else {
+            FileKind::Binary(detect_binary_kind(bytes))
+        };
+        Self {
+            kind,
+            size: bytes.len(),
+        }
+    }
+}
 
 /// A file that was moved or renamed without modifying its bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,8 +48,8 @@ pub struct RenamedFile {
     pub from: PathBuf,
     /// New path in the new tree.
     pub to: PathBuf,
-    /// Byte length of the identical file content.
-    pub size: usize,
+    /// Byte length and type of the identical file content.
+    pub info: FileInfo,
 }
 
 /// Content-level change for a file that exists at the same path in both trees.
@@ -22,16 +58,16 @@ pub enum FileContentChange {
     /// Both old and new versions are valid UTF-8 text.
     Text(TextDiff),
     /// At least one version is binary.
-    Binary { old_size: usize, new_size: usize },
+    Binary(BinarySummary),
 }
 
 /// A single structured change between two file trees.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TreeChange {
     /// File exists only in the new tree.
-    Added { path: PathBuf, size: usize },
+    Added { path: PathBuf, info: FileInfo },
     /// File exists only in the old tree.
-    Removed { path: PathBuf, size: usize },
+    Removed { path: PathBuf, info: FileInfo },
     /// File exists at the same path in both trees with different bytes.
     Modified {
         path: PathBuf,
@@ -86,10 +122,22 @@ pub fn diff_trees(old: &BTreeMap<PathBuf, &[u8]>, new: &BTreeMap<PathBuf, &[u8]>
                 if old_bytes != new_bytes {
                     let change = match diff_text_bytes(old_bytes, new_bytes) {
                         Some(text_diff) => FileContentChange::Text(text_diff),
-                        None => FileContentChange::Binary {
-                            old_size: old_bytes.len(),
-                            new_size: new_bytes.len(),
-                        },
+                        None => {
+                            let summary = summarize_binary_change(old_bytes, new_bytes).unwrap_or(
+                                BinarySummary {
+                                    old: BinaryFileInfo {
+                                        kind: BinaryKind::Unknown,
+                                        size: old_bytes.len(),
+                                    },
+                                    new: BinaryFileInfo {
+                                        kind: BinaryKind::Unknown,
+                                        size: new_bytes.len(),
+                                    },
+                                    size_delta: 0,
+                                },
+                            );
+                            FileContentChange::Binary(summary)
+                        }
                     };
                     changes.push(TreeChange::Modified {
                         path: path.clone(),
@@ -128,7 +176,7 @@ pub fn diff_trees(old: &BTreeMap<PathBuf, &[u8]>, new: &BTreeMap<PathBuf, &[u8]>
                     changes.push(TreeChange::Renamed(RenamedFile {
                         from: removed[rem_idx].0.clone(),
                         to: (*new_path).clone(),
-                        size: new_bytes.len(),
+                        info: FileInfo::from_bytes(new_bytes),
                     }));
                     break;
                 }
@@ -140,7 +188,7 @@ pub fn diff_trees(old: &BTreeMap<PathBuf, &[u8]>, new: &BTreeMap<PathBuf, &[u8]>
         if !matched_removed[idx] {
             changes.push(TreeChange::Removed {
                 path: path.clone(),
-                size: bytes.len(),
+                info: FileInfo::from_bytes(bytes),
             });
         }
     }
@@ -149,7 +197,7 @@ pub fn diff_trees(old: &BTreeMap<PathBuf, &[u8]>, new: &BTreeMap<PathBuf, &[u8]>
         if !matched_added[idx] {
             changes.push(TreeChange::Added {
                 path: path.clone(),
-                size: bytes.len(),
+                info: FileInfo::from_bytes(bytes),
             });
         }
     }
@@ -191,7 +239,10 @@ mod tests {
             vec![TreeChange::Renamed(RenamedFile {
                 from: PathBuf::from("notes.txt"),
                 to: PathBuf::from("archive/notes_2025.txt"),
-                size: 12,
+                info: FileInfo {
+                    kind: FileKind::Text,
+                    size: 12,
+                },
             })]
         );
     }
@@ -208,11 +259,17 @@ mod tests {
             vec![
                 TreeChange::Removed {
                     path: PathBuf::from("a.txt"),
-                    size: 5,
+                    info: FileInfo {
+                        kind: FileKind::Text,
+                        size: 5,
+                    },
                 },
                 TreeChange::Added {
                     path: PathBuf::from("b.txt"),
-                    size: 4,
+                    info: FileInfo {
+                        kind: FileKind::Text,
+                        size: 4,
+                    },
                 },
             ]
         );
@@ -237,16 +294,75 @@ mod tests {
                 TreeChange::Renamed(RenamedFile {
                     from: PathBuf::from("a.bin"),
                     to: PathBuf::from("x.bin"),
-                    size: 3,
+                    info: FileInfo {
+                        kind: FileKind::Binary(BinaryKind::Unknown),
+                        size: 3,
+                    },
                 }),
                 TreeChange::Renamed(RenamedFile {
                     from: PathBuf::from("b.bin"),
                     to: PathBuf::from("y.bin"),
-                    size: 3,
+                    info: FileInfo {
+                        kind: FileKind::Binary(BinaryKind::Unknown),
+                        size: 3,
+                    },
                 }),
                 TreeChange::Added {
                     path: PathBuf::from("z.bin"),
-                    size: 3,
+                    info: FileInfo {
+                        kind: FileKind::Binary(BinaryKind::Unknown),
+                        size: 3,
+                    },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn summarizes_binary_add_remove_and_modify_in_tree_diff() {
+        let old = BTreeMap::from([
+            (PathBuf::from("doc.pdf"), b"%PDF-1.4\nv1".as_slice()),
+            (PathBuf::from("old.png"), b"\x89PNG\r\n\x1a\n1".as_slice()),
+        ]);
+        let new = BTreeMap::from([
+            (PathBuf::from("doc.pdf"), b"%PDF-1.4\nv2-longer".as_slice()),
+            (
+                PathBuf::from("sheet.xlsx"),
+                b"PK\x03\x04xl/workbook.xml".as_slice(),
+            ),
+        ]);
+
+        let diff = diff_trees(&old, &new);
+        assert_eq!(
+            diff.changes,
+            vec![
+                TreeChange::Modified {
+                    path: PathBuf::from("doc.pdf"),
+                    change: FileContentChange::Binary(BinarySummary {
+                        old: BinaryFileInfo {
+                            kind: BinaryKind::Pdf,
+                            size: 11,
+                        },
+                        new: BinaryFileInfo {
+                            kind: BinaryKind::Pdf,
+                            size: 18,
+                        },
+                        size_delta: 7,
+                    }),
+                },
+                TreeChange::Removed {
+                    path: PathBuf::from("old.png"),
+                    info: FileInfo {
+                        kind: FileKind::Binary(BinaryKind::Png),
+                        size: 9,
+                    },
+                },
+                TreeChange::Added {
+                    path: PathBuf::from("sheet.xlsx"),
+                    info: FileInfo {
+                        kind: FileKind::Binary(BinaryKind::Xlsx),
+                        size: 19,
+                    },
                 },
             ]
         );
