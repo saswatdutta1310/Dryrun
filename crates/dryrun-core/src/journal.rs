@@ -1,0 +1,315 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use dryrun_api::{Change, Error, ReadView, TxId};
+use serde::{Deserialize, Serialize};
+
+use crate::failpoint;
+use crate::store::Store;
+
+pub const STAGE_DIR_NAME: &str = ".dryrun_stage";
+pub const UNDO_DIR_NAME: &str = ".dryrun_undo";
+pub const JOURNAL_FILE_NAME: &str = "tx_journal.json";
+
+/// Phase of a commit recorded in `tx_journal.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalPhase {
+    Staged,
+    BackingUp,
+    Applying,
+    Committed,
+}
+
+/// Single operation planned in `tx_journal.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum JournalOp {
+    Write {
+        path: String,
+        staged_rel: String,
+        existed_before: bool,
+        undo_rel: Option<String>,
+    },
+    Delete {
+        path: String,
+        undo_rel: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+        staged_rel: String,
+        undo_from_rel: String,
+        to_existed_before: bool,
+        undo_to_rel: Option<String>,
+    },
+}
+
+/// Crash-recovery journal written before modifying the real workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxJournal {
+    pub tx_id: u64,
+    pub root: String,
+    pub phase: JournalPhase,
+    pub stage_dir: String,
+    pub undo_dir: String,
+    pub ops: Vec<JournalOp>,
+}
+
+/// Returns `<root>/.dryrun_stage/tx-<id>`.
+#[must_use]
+pub fn tx_stage_dir(root: &Path, tx: TxId) -> PathBuf {
+    root.join(STAGE_DIR_NAME).join(tx.to_string())
+}
+
+/// Returns `<root>/.dryrun_undo/tx-<id>`.
+#[must_use]
+pub fn tx_undo_dir(root: &Path, tx: TxId) -> PathBuf {
+    root.join(UNDO_DIR_NAME).join(tx.to_string())
+}
+
+/// Returns `<root>/.dryrun_undo/tx-<id>/tx_journal.json`.
+#[must_use]
+pub fn tx_journal_path(root: &Path, tx: TxId) -> PathBuf {
+    tx_undo_dir(root, tx).join(JOURNAL_FILE_NAME)
+}
+
+/// Stages all selected changes inside `<root>/.dryrun_stage/tx-<id>`, fsyncs them,
+/// and writes `<root>/.dryrun_undo/tx-<id>/tx_journal.json`.
+pub fn stage_and_write_journal(
+    store: &Store,
+    tx: TxId,
+    root: &Path,
+    selected: &[Change],
+) -> Result<(TxJournal, PathBuf), Error> {
+    let stage_dir = tx_stage_dir(root, tx);
+    let undo_dir = tx_undo_dir(root, tx);
+    let journal_path = tx_journal_path(root, tx);
+
+    fs::create_dir_all(&stage_dir).map_err(|e| Error::Engine {
+        path: None,
+        message: format!("failed to create stage dir `{}`: {e}", stage_dir.display()),
+    })?;
+    fs::create_dir_all(&undo_dir).map_err(|e| Error::Engine {
+        path: None,
+        message: format!("failed to create undo dir `{}`: {e}", undo_dir.display()),
+    })?;
+
+    let mut ops = Vec::with_capacity(selected.len());
+
+    for change in selected {
+        match change {
+            Change::Added { path } => {
+                let bytes = store.read(tx, path, ReadView::Shadow)?;
+                let staged_file = stage_dir.join(path.as_str());
+                write_staged_file(&staged_file, &bytes)?;
+                ops.push(JournalOp::Write {
+                    path: path.as_str().to_owned(),
+                    staged_rel: path.as_str().to_owned(),
+                    existed_before: false,
+                    undo_rel: None,
+                });
+            }
+            Change::Modified { path } => {
+                let bytes = store.read(tx, path, ReadView::Shadow)?;
+                let staged_file = stage_dir.join(path.as_str());
+                write_staged_file(&staged_file, &bytes)?;
+                ops.push(JournalOp::Write {
+                    path: path.as_str().to_owned(),
+                    staged_rel: path.as_str().to_owned(),
+                    existed_before: true,
+                    undo_rel: Some(format!("orig/{}", path.as_str())),
+                });
+            }
+            Change::Deleted { path } => {
+                ops.push(JournalOp::Delete {
+                    path: path.as_str().to_owned(),
+                    undo_rel: format!("orig/{}", path.as_str()),
+                });
+            }
+            Change::Renamed { from, to } => {
+                let bytes = store.read(tx, to, ReadView::Shadow)?;
+                let staged_file = stage_dir.join(to.as_str());
+                write_staged_file(&staged_file, &bytes)?;
+                let to_existed = root.join(to.as_str()).exists();
+                let undo_to_rel = to_existed.then(|| format!("orig/{}", to.as_str()));
+                ops.push(JournalOp::Rename {
+                    from: from.as_str().to_owned(),
+                    to: to.as_str().to_owned(),
+                    staged_rel: to.as_str().to_owned(),
+                    undo_from_rel: format!("orig/{}", from.as_str()),
+                    to_existed_before: to_existed,
+                    undo_to_rel,
+                });
+            }
+        }
+    }
+
+    fsync_dir(&stage_dir)?;
+    failpoint::hit("after_stage");
+
+    let journal = TxJournal {
+        tx_id: tx.as_u64(),
+        root: root.to_string_lossy().into_owned(),
+        phase: JournalPhase::Staged,
+        stage_dir: stage_dir.to_string_lossy().into_owned(),
+        undo_dir: undo_dir.to_string_lossy().into_owned(),
+        ops,
+    };
+
+    write_journal_atomic(&journal_path, &journal)?;
+    failpoint::hit("after_journal");
+
+    Ok((journal, journal_path))
+}
+
+pub fn write_journal_atomic(path: &Path, journal: &TxJournal) -> Result<(), Error> {
+    let json = serde_json::to_vec_pretty(journal).map_err(|e| Error::Engine {
+        path: None,
+        message: format!("failed to serialize tx_journal.json: {e}"),
+    })?;
+
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut file = File::create(&tmp).map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to create temp journal `{}`: {e}", tmp.display()),
+        })?;
+        file.write_all(&json).map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to write temp journal `{}`: {e}", tmp.display()),
+        })?;
+        file.sync_all().map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to fsync temp journal `{}`: {e}", tmp.display()),
+        })?;
+    }
+
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        Error::Engine {
+            path: None,
+            message: format!("failed to rename journal `{}`: {e}", path.display()),
+        }
+    })?;
+
+    if let Some(parent) = path.parent() {
+        fsync_dir(parent)?;
+    }
+
+    Ok(())
+}
+
+pub fn read_journal(path: &Path) -> Result<TxJournal, Error> {
+    let bytes = fs::read(path).map_err(|e| Error::Engine {
+        path: None,
+        message: format!("failed to read journal `{}`: {e}", path.display()),
+    })?;
+    serde_json::from_slice(&bytes).map_err(|e| Error::Engine {
+        path: None,
+        message: format!("failed to parse journal `{}`: {e}", path.display()),
+    })
+}
+
+fn write_staged_file(dest: &Path, bytes: &[u8]) -> Result<(), Error> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to create stage subdir `{}`: {e}", parent.display()),
+        })?;
+    }
+    let mut file = File::create(dest).map_err(|e| Error::Engine {
+        path: None,
+        message: format!("failed to create staged file `{}`: {e}", dest.display()),
+    })?;
+    file.write_all(bytes).map_err(|e| Error::Engine {
+        path: None,
+        message: format!("failed to write staged file `{}`: {e}", dest.display()),
+    })?;
+    file.sync_all().map_err(|e| Error::Engine {
+        path: None,
+        message: format!("failed to fsync staged file `{}`: {e}", dest.display()),
+    })?;
+    if let Some(parent) = dest.parent() {
+        fsync_dir(parent)?;
+    }
+    Ok(())
+}
+
+pub fn fsync_dir(dir: &Path) -> Result<(), Error> {
+    #[cfg(unix)]
+    {
+        let handle = File::open(dir).map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to open dir `{}` for fsync: {e}", dir.display()),
+        })?;
+        handle.sync_all().map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to fsync dir `{}`: {e}", dir.display()),
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        JournalOp, JournalPhase, read_journal, stage_and_write_journal, tx_journal_path,
+        tx_stage_dir,
+    };
+    use crate::store::{Store, StoreConfig};
+    use dryrun_api::RelPath;
+    use tempfile::TempDir;
+
+    fn rel(raw: &str) -> RelPath {
+        RelPath::new(raw).unwrap_or_else(|e| panic!("valid rel `{raw}`: {e}"))
+    }
+
+    #[test]
+    fn stages_files_and_writes_tx_journal() {
+        let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        std::fs::write(workspace.path().join("a.txt"), b"old-a")
+            .unwrap_or_else(|e| panic!("write a: {e}"));
+
+        let mut store = Store::open(StoreConfig::new(data_dir.path()))
+            .unwrap_or_else(|e| panic!("open store: {e}"));
+        let tx = store
+            .begin_at(workspace.path())
+            .unwrap_or_else(|e| panic!("begin: {e}"));
+
+        store
+            .write(tx, &rel("a.txt"), b"new-a")
+            .unwrap_or_else(|e| panic!("write a: {e}"));
+        store
+            .write(tx, &rel("b.txt"), b"new-b")
+            .unwrap_or_else(|e| panic!("write b: {e}"));
+
+        let changes = store.changes(tx).unwrap_or_else(|e| panic!("changes: {e}"));
+        let (journal, jpath) = stage_and_write_journal(&store, tx, workspace.path(), &changes)
+            .unwrap_or_else(|e| panic!("stage: {e}"));
+
+        assert_eq!(jpath, tx_journal_path(workspace.path(), tx));
+        assert_eq!(journal.phase, JournalPhase::Staged);
+        assert_eq!(journal.ops.len(), 2);
+
+        let stage_dir = tx_stage_dir(workspace.path(), tx);
+        assert_eq!(
+            std::fs::read(stage_dir.join("a.txt")).unwrap_or_else(|e| panic!("read stage a: {e}")),
+            b"new-a"
+        );
+        assert_eq!(
+            std::fs::read(stage_dir.join("b.txt")).unwrap_or_else(|e| panic!("read stage b: {e}")),
+            b"new-b"
+        );
+
+        let loaded = read_journal(&jpath).unwrap_or_else(|e| panic!("read journal: {e}"));
+        assert_eq!(loaded, journal);
+        assert!(matches!(loaded.ops[0], JournalOp::Write { .. }));
+    }
+}

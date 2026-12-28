@@ -1,6 +1,8 @@
 pub mod blob;
 pub mod event;
+pub mod failpoint;
 pub mod jail;
+pub mod journal;
 pub mod lock;
 pub mod manifest;
 mod migrations;
