@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use crate::binary::{
     BinaryFileInfo, BinaryKind, BinarySummary, detect_binary_kind, summarize_binary_change,
 };
+use crate::pdf::{PdfDiff, diff_pdf_bytes};
 use crate::text::{TextDiff, diff_text_bytes, is_text_bytes};
 use crate::xlsx::{XlsxDiff, diff_xlsx_bytes};
 
@@ -60,6 +61,8 @@ pub enum FileContentChange {
     Text(TextDiff),
     /// Both old and new versions are XLSX spreadsheets.
     Xlsx(XlsxDiff),
+    /// Both old and new versions are PDF documents.
+    Pdf(PdfDiff),
     /// At least one version is binary.
     Binary(BinarySummary),
 }
@@ -127,6 +130,10 @@ pub fn diff_trees(old: &BTreeMap<PathBuf, &[u8]>, new: &BTreeMap<PathBuf, &[u8]>
                         && detect_binary_kind(new_bytes) == BinaryKind::Xlsx
                     {
                         FileContentChange::Xlsx(diff_xlsx_bytes(old_bytes, new_bytes))
+                    } else if detect_binary_kind(old_bytes) == BinaryKind::Pdf
+                        && detect_binary_kind(new_bytes) == BinaryKind::Pdf
+                    {
+                        FileContentChange::Pdf(diff_pdf_bytes(old_bytes, new_bytes))
                     } else if let Some(text_diff) = diff_text_bytes(old_bytes, new_bytes) {
                         FileContentChange::Text(text_diff)
                     } else {
@@ -327,11 +334,14 @@ mod tests {
     #[test]
     fn summarizes_binary_add_remove_and_modify_in_tree_diff() {
         let old = BTreeMap::from([
-            (PathBuf::from("doc.pdf"), b"%PDF-1.4\nv1".as_slice()),
+            (PathBuf::from("logo.png"), b"\x89PNG\r\n\x1a\nv1".as_slice()),
             (PathBuf::from("old.png"), b"\x89PNG\r\n\x1a\n1".as_slice()),
         ]);
         let new = BTreeMap::from([
-            (PathBuf::from("doc.pdf"), b"%PDF-1.4\nv2-longer".as_slice()),
+            (
+                PathBuf::from("logo.png"),
+                b"\x89PNG\r\n\x1a\nv2-longer".as_slice(),
+            ),
             (
                 PathBuf::from("sheet.xlsx"),
                 b"PK\x03\x04xl/workbook.xml".as_slice(),
@@ -343,15 +353,15 @@ mod tests {
             diff.changes,
             vec![
                 TreeChange::Modified {
-                    path: PathBuf::from("doc.pdf"),
+                    path: PathBuf::from("logo.png"),
                     change: FileContentChange::Binary(BinarySummary {
                         old: BinaryFileInfo {
-                            kind: BinaryKind::Pdf,
-                            size: 11,
+                            kind: BinaryKind::Png,
+                            size: 10,
                         },
                         new: BinaryFileInfo {
-                            kind: BinaryKind::Pdf,
-                            size: 18,
+                            kind: BinaryKind::Png,
+                            size: 17,
                         },
                         size_delta: 7,
                     }),

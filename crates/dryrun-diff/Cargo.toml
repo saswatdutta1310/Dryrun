@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 calamine = "0.41"
+lopdf = "0.34"
 
 [lints]
 workspace = true
