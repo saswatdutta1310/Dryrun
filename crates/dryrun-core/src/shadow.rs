@@ -375,7 +375,7 @@ impl Store {
         let selected: Vec<Change> = self
             .changes(tx)?
             .into_iter()
-            .filter(|c| selection.contains(c.path()))
+            .filter(|c| selection_matches_change(selection, c))
             .collect();
 
         let mut paths = Vec::new();
@@ -1261,16 +1261,19 @@ impl Store {
     }
 }
 
+fn selection_matches_change(selection: &Selection, change: &Change) -> bool {
+    match change {
+        Change::Renamed { from, to } => selection.contains(to) || selection.contains(from),
+        _ => selection.contains(change.path()),
+    }
+}
+
 fn partition_selection(all: &[Change], selection: &Selection) -> (Vec<Change>, Vec<RelPath>) {
     let mut selected = Vec::new();
     let mut skipped = Vec::new();
 
     for change in all {
-        let is_selected = match change {
-            Change::Renamed { from, to } => selection.contains(to) || selection.contains(from),
-            _ => selection.contains(change.path()),
-        };
-        if is_selected {
+        if selection_matches_change(selection, change) {
             selected.push(change.clone());
         } else {
             skipped.push(change.path().clone());
@@ -2041,6 +2044,60 @@ mod tests {
             std::fs::read(undo_dir.join("orig/old_name.txt"))
                 .unwrap_or_else(|e| panic!("read undo old_name: {e}")),
             b"moved"
+        );
+    }
+
+    #[test]
+    fn partial_commit_applies_only_selected_and_treats_rename_as_one_unit() {
+        let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        std::fs::write(workspace.path().join("src.txt"), b"rename-me")
+            .unwrap_or_else(|e| panic!("write src: {e}"));
+        std::fs::write(workspace.path().join("unselected.txt"), b"stay-old")
+            .unwrap_or_else(|e| panic!("write unselected: {e}"));
+
+        let mut store =
+            Store::open(StoreConfig::new(data_dir.path())).unwrap_or_else(|e| panic!("open: {e}"));
+        let tx = store
+            .begin_at(workspace.path())
+            .unwrap_or_else(|e| panic!("begin: {e}"));
+
+        store
+            .rename(tx, &rel("src.txt"), &rel("dst.txt"))
+            .unwrap_or_else(|e| panic!("rename: {e}"));
+        store
+            .write(tx, &rel("unselected.txt"), b"shadow-only")
+            .unwrap_or_else(|e| panic!("write unselected: {e}"));
+        store
+            .write(tx, &rel("picked.txt"), b"picked-new")
+            .unwrap_or_else(|e| panic!("write picked: {e}"));
+
+        // Select rename by its `from` path plus `picked.txt`; omit `unselected.txt`.
+        let selection = Selection::Paths(vec![rel("src.txt"), rel("picked.txt")]);
+        let report = store
+            .commit(tx, &selection)
+            .unwrap_or_else(|e| panic!("partial commit: {e}"));
+
+        assert!(report.conflicts.is_empty());
+        assert_eq!(report.skipped, vec![rel("unselected.txt")]);
+        assert_eq!(report.committed, vec![rel("dst.txt"), rel("picked.txt")]);
+
+        // Rename applied as one unit, picked.txt written, unselected.txt untouched.
+        assert!(!workspace.path().join("src.txt").exists());
+        assert_eq!(
+            std::fs::read(workspace.path().join("dst.txt"))
+                .unwrap_or_else(|e| panic!("read dst: {e}")),
+            b"rename-me"
+        );
+        assert_eq!(
+            std::fs::read(workspace.path().join("picked.txt"))
+                .unwrap_or_else(|e| panic!("read picked: {e}")),
+            b"picked-new"
+        );
+        assert_eq!(
+            std::fs::read(workspace.path().join("unselected.txt"))
+                .unwrap_or_else(|e| panic!("read unselected: {e}")),
+            b"stay-old"
         );
     }
 }
