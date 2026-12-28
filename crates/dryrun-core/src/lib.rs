@@ -1,3 +1,8 @@
+mod migrations;
+pub mod store;
+
+pub use store::{Store, StoreConfig, default_data_dir};
+
 #[must_use]
 pub fn crate_name() -> &'static str {
     "dryrun-core"
