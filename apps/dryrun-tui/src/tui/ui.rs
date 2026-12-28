@@ -26,7 +26,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     match app.screen {
         Screen::TaskInput => draw_task_input(frame, chunks[1], app),
         Screen::Progress => draw_progress(frame, chunks[1], app),
-        Screen::Review => draw_review_summary(frame, chunks[1], app),
+        Screen::Review => draw_review(frame, chunks[1], app),
     }
 
     draw_footer(frame, chunks[2], app);
@@ -174,33 +174,141 @@ fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(logs, chunks[1]);
 }
 
-fn draw_review_summary(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_review(frame: &mut Frame, area: Rect, app: &App) {
     let Some(review) = &app.review else {
         return;
     };
 
-    let mut lines = vec![Line::from(Span::styled(
-        format!(
-            "Transaction {} is ready in PREVIEW ({} step(s), {} token(s)).",
-            review.tx, review.steps_taken, review.total_tokens
+    let risk_height = if review.card.risk_flags.is_empty() {
+        4
+    } else {
+        (3 + review.card.risk_flags.len() as u16).min(8)
+    };
+
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(risk_height), Constraint::Min(6)])
+        .split(area);
+
+    let mut summary_lines = vec![Line::from(vec![
+        Span::styled(
+            format!("{} ", review.tx),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         ),
-        Style::default()
-            .fg(Color::Green)
-            .add_modifier(Modifier::BOLD),
-    ))];
+        Span::raw(&review.card.summary.headline),
+    ])];
+
     if let Some(banner) = &review.status_banner {
-        lines.push(Line::from(Span::styled(
-            banner.clone(),
+        summary_lines.push(Line::from(Span::styled(
+            banner.as_str(),
             Style::default().fg(Color::Yellow),
         )));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(review.assistant_message.as_str()));
 
-    let widget = Paragraph::new(lines)
+    if review.card.risk_flags.is_empty() {
+        summary_lines.push(Line::from(Span::styled(
+            "[NONE] No risk flags detected.",
+            Style::default().fg(Color::Green),
+        )));
+    } else {
+        for flag in &review.card.risk_flags {
+            summary_lines.push(Line::from(Span::styled(
+                format!("[RISK] {}", flag.reason),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+    }
+
+    let summary = Paragraph::new(summary_lines)
+        .wrap(Wrap { trim: true })
+        .block(
+            Block::default()
+                .title(" Summary & Risk Flags ")
+                .borders(Borders::ALL),
+        );
+    frame.render_widget(summary, outer[0]);
+
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+        .split(outer[1]);
+
+    let file_items: Vec<ListItem> = if review.items.is_empty() {
+        vec![ListItem::new(" (no file changes)")]
+    } else {
+        review
+            .items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let check = if item.selected { "[x]" } else { "[ ]" };
+                let pointer = if idx == review.selected_index {
+                    ">"
+                } else {
+                    " "
+                };
+                let style = if idx == review.selected_index {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else if !item.selected {
+                    Style::default().fg(Color::DarkGray)
+                } else {
+                    Style::default()
+                };
+                ListItem::new(Line::from(Span::styled(
+                    format!("{pointer} {check} {} {}", item.badge, item.display_name),
+                    style,
+                )))
+            })
+            .collect()
+    };
+
+    let files_list = List::new(file_items).block(
+        Block::default()
+            .title(" Changes (Space: toggle) ")
+            .borders(Borders::ALL),
+    );
+    frame.render_widget(files_list, panes[0]);
+
+    let diff_lines: Vec<Line> = match review.current_item() {
+        Some(item) => item
+            .diff_lines
+            .iter()
+            .map(|line| {
+                let style = if line.starts_with("+ ") {
+                    if line.contains("[REDACTED:") {
+                        Style::default().fg(Color::Yellow)
+                    } else {
+                        Style::default().fg(Color::Green)
+                    }
+                } else if line.starts_with("- ") {
+                    Style::default().fg(Color::Red)
+                } else if line.starts_with("@@") {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default()
+                };
+                Line::from(Span::styled(line.as_str(), style))
+            })
+            .collect(),
+        None => vec![Line::from(review.assistant_message.as_str())],
+    };
+
+    let diff_title = review.current_item().map_or_else(
+        || " Diff & Details ".to_owned(),
+        |item| format!(" Diff: {} ", item.display_name),
+    );
+    let diff_pane = Paragraph::new(diff_lines)
+        .scroll((review.diff_scroll, 0))
         .wrap(Wrap { trim: false })
-        .block(Block::default().title(" Review ").borders(Borders::ALL));
-    frame.render_widget(widget, area);
+        .block(Block::default().title(diff_title).borders(Borders::ALL));
+    frame.render_widget(diff_pane, panes[1]);
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {

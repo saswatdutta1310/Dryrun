@@ -1,11 +1,17 @@
 //! Interactive TUI application state and key handling.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use dryrun_agent::{AgentOutcome, CancelHandle};
-use dryrun_api::{TxId, TxRecord};
+use dryrun_api::{RelPath, Selection, TxId, TxRecord};
+use dryrun_diff::{
+    FileContentChange, LineChangeKind, PdfTextStatus, SheetChangeKind, TreeChange,
+    detect_secrets_in_bytes,
+};
+
+use crate::render::ReviewCard;
 
 /// Active screen in the TUI state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +29,7 @@ pub enum AppAction {
     SubmitTask(String),
     CancelTask,
     Rewind,
-    Commit,
+    Commit(Selection),
 }
 
 /// Progress tracking state while an agent task is running.
@@ -59,14 +65,239 @@ impl ProgressState {
     }
 }
 
-/// Summary state for the review screen (expanded with diffs and selection in review view).
+/// Single selectable file entry in the review screen.
 #[derive(Debug, Clone)]
-pub struct ReviewSummaryState {
+pub struct ReviewFileItem {
+    pub rel_path: RelPath,
+    pub badge: &'static str,
+    pub display_name: String,
+    pub selected: bool,
+    pub diff_lines: Vec<String>,
+}
+
+/// Full interactive review and approval state for a transaction in `PREVIEW`.
+#[derive(Debug, Clone)]
+pub struct ReviewState {
     pub tx: TxId,
     pub assistant_message: String,
     pub steps_taken: usize,
     pub total_tokens: u64,
     pub status_banner: Option<String>,
+    pub card: ReviewCard,
+    pub items: Vec<ReviewFileItem>,
+    pub selected_index: usize,
+    pub diff_scroll: u16,
+}
+
+impl ReviewState {
+    /// Builds a [`ReviewState`] from a [`ReviewCard`] with all files selected by default.
+    #[must_use]
+    pub fn from_card(
+        card: ReviewCard,
+        assistant_message: String,
+        steps_taken: usize,
+        total_tokens: u64,
+        status_banner: Option<String>,
+    ) -> Self {
+        let mut items = Vec::new();
+
+        for path in &card.added {
+            if let Ok(rel_path) = RelPath::new(path) {
+                let diff_lines = diff_lines_for_path(&card, path, "Added file");
+                items.push(ReviewFileItem {
+                    rel_path,
+                    badge: "[+]",
+                    display_name: path.clone(),
+                    selected: true,
+                    diff_lines,
+                });
+            }
+        }
+        for path in &card.modified {
+            if let Ok(rel_path) = RelPath::new(path) {
+                let diff_lines = diff_lines_for_path(&card, path, "Modified file");
+                items.push(ReviewFileItem {
+                    rel_path,
+                    badge: "[~]",
+                    display_name: path.clone(),
+                    selected: true,
+                    diff_lines,
+                });
+            }
+        }
+        for (from, to) in &card.renamed {
+            if let Ok(rel_path) = RelPath::new(to) {
+                let diff_lines = vec![format!("Renamed: {from} -> {to}")];
+                items.push(ReviewFileItem {
+                    rel_path,
+                    badge: "[R]",
+                    display_name: format!("{from} -> {to}"),
+                    selected: true,
+                    diff_lines,
+                });
+            }
+        }
+        for path in &card.deleted {
+            if let Ok(rel_path) = RelPath::new(path) {
+                let diff_lines = vec![format!("Deleted: {path}")];
+                items.push(ReviewFileItem {
+                    rel_path,
+                    badge: "[-]",
+                    display_name: path.clone(),
+                    selected: true,
+                    diff_lines,
+                });
+            }
+        }
+
+        Self {
+            tx: card.tx,
+            assistant_message,
+            steps_taken,
+            total_tokens,
+            status_banner,
+            card,
+            items,
+            selected_index: 0,
+            diff_scroll: 0,
+        }
+    }
+
+    /// Returns the currently highlighted file item, if any.
+    #[must_use]
+    pub fn current_item(&self) -> Option<&ReviewFileItem> {
+        self.items.get(self.selected_index)
+    }
+
+    /// Builds a [`Selection`] from the currently checked files.
+    #[must_use]
+    pub fn build_selection(&self) -> Option<Selection> {
+        let selected: Vec<RelPath> = self
+            .items
+            .iter()
+            .filter(|item| item.selected)
+            .map(|item| item.rel_path.clone())
+            .collect();
+        if selected.is_empty() {
+            None
+        } else if selected.len() == self.items.len() {
+            Some(Selection::All)
+        } else {
+            Some(Selection::Paths(selected))
+        }
+    }
+}
+
+fn diff_lines_for_path(card: &ReviewCard, path: &str, fallback: &str) -> Vec<String> {
+    let target = Path::new(path);
+    for change in &card.tree_diff.changes {
+        if let TreeChange::Modified { path: p, change } = change
+            && p == target
+        {
+            return format_content_change(change);
+        }
+    }
+    vec![format!("{fallback}: {path}")]
+}
+
+fn format_content_change(change: &FileContentChange) -> Vec<String> {
+    match change {
+        FileContentChange::Text(text) => {
+            if text.truncated {
+                return vec!["[TRUNCATED] Line diff exceeded size bounds.".to_owned()];
+            }
+            let mut lines = Vec::new();
+            for hunk in &text.hunks {
+                lines.push(format!(
+                    "@@ -{},{} +{},{} @@",
+                    hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+                ));
+                for line in &hunk.lines {
+                    match line.kind {
+                        LineChangeKind::Context => lines.push(format!("  {}", line.content)),
+                        LineChangeKind::Removed => lines.push(format!("- {}", line.content)),
+                        LineChangeKind::Added => {
+                            let content = if detect_secrets_in_bytes(
+                                Path::new("line"),
+                                line.content.as_bytes(),
+                            )
+                            .is_empty()
+                            {
+                                line.content.as_str()
+                            } else {
+                                "[REDACTED: likely secret]"
+                            };
+                            lines.push(format!("+ {content}"));
+                        }
+                    }
+                }
+            }
+            if lines.is_empty() {
+                lines.push("(no textual diff lines)".to_owned());
+            }
+            lines
+        }
+        FileContentChange::Xlsx(xlsx) => {
+            if let Some(err) = &xlsx.error {
+                return vec![format!("[ERROR] {err}")];
+            }
+            if xlsx.bytes_differ_without_parsed_diff {
+                return vec![
+                    "[NOTE] Raw bytes differ; cell values and formulas are identical.".to_owned(),
+                ];
+            }
+            let mut lines = Vec::new();
+            for sheet in &xlsx.sheets {
+                let kind = match sheet.kind {
+                    SheetChangeKind::Added => "added",
+                    SheetChangeKind::Removed => "removed",
+                    SheetChangeKind::Modified => "modified",
+                };
+                lines.push(format!("Sheet '{}' ({kind}):", sheet.name));
+                for cell in &sheet.cell_diffs {
+                    lines.push(format!("  {} changed", cell.address));
+                }
+            }
+            lines
+        }
+        FileContentChange::Pdf(pdf) => {
+            let mut lines = vec![format!(
+                "Pages: {} -> {}",
+                pdf.old
+                    .page_count
+                    .map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
+                pdf.new
+                    .page_count
+                    .map_or_else(|| "unknown".to_owned(), |n| n.to_string())
+            )];
+            for (label, status) in [("Old", &pdf.old.text_status), ("New", &pdf.new.text_status)] {
+                if let PdfTextStatus::EmptyOrUnextractable { reason }
+                | PdfTextStatus::Failed { reason } = status
+                {
+                    lines.push(format!("{label} text: {reason}"));
+                }
+            }
+            if let Some(text) = &pdf.text_diff
+                && !text.is_empty()
+            {
+                lines.extend(format_content_change(&FileContentChange::Text(
+                    text.clone(),
+                )));
+            }
+            lines
+        }
+        FileContentChange::Binary(bin) => {
+            let delta = if bin.size_delta > 0 {
+                format!("+{}", bin.size_delta)
+            } else {
+                bin.size_delta.to_string()
+            };
+            vec![format!(
+                "[BINARY: {}] {} -> {} bytes ({delta} bytes)",
+                bin.new.kind, bin.old.size, bin.new.size
+            )]
+        }
+    }
 }
 
 /// Root TUI application state.
@@ -80,7 +311,7 @@ pub struct App {
     pub status_message: Option<String>,
     pub recent_history: Vec<TxRecord>,
     pub progress: Option<ProgressState>,
-    pub review: Option<ReviewSummaryState>,
+    pub review: Option<ReviewState>,
 }
 
 impl App {
@@ -114,29 +345,29 @@ impl App {
         }
     }
 
-    /// Transitions into the review screen after a task reaches `PREVIEW`.
-    pub fn enter_review_from_outcome(&mut self, outcome: &AgentOutcome) {
+    /// Transitions into the review screen after a task completes in `PREVIEW`.
+    pub fn enter_review_from_outcome(&mut self, card: ReviewCard, outcome: &AgentOutcome) {
         self.progress = None;
-        self.review = Some(ReviewSummaryState {
-            tx: outcome.tx,
-            assistant_message: outcome.assistant_message.clone(),
-            steps_taken: outcome.steps_taken,
-            total_tokens: outcome.total_tokens.total_tokens,
-            status_banner: None,
-        });
+        self.review = Some(ReviewState::from_card(
+            card,
+            outcome.assistant_message.clone(),
+            outcome.steps_taken,
+            outcome.total_tokens.total_tokens,
+            None,
+        ));
         self.screen = Screen::Review;
     }
 
     /// Transitions into the review screen when a partial run stopped in `PREVIEW`.
-    pub fn enter_review_partial(&mut self, tx: TxId, notice: String) {
+    pub fn enter_review_partial(&mut self, card: ReviewCard, notice: String) {
         self.progress = None;
-        self.review = Some(ReviewSummaryState {
-            tx,
-            assistant_message: notice.clone(),
-            steps_taken: 0,
-            total_tokens: 0,
-            status_banner: Some(notice),
-        });
+        self.review = Some(ReviewState::from_card(
+            card,
+            notice.clone(),
+            0,
+            0,
+            Some(notice),
+        ));
         self.screen = Screen::Review;
     }
 
@@ -279,6 +510,10 @@ impl App {
     }
 
     fn handle_review_key(&mut self, key: KeyEvent) -> AppAction {
+        let Some(review) = &mut self.review else {
+            return AppAction::None;
+        };
+
         match key.code {
             KeyCode::Char('?') | KeyCode::F(1) => {
                 self.show_help = true;
@@ -286,7 +521,52 @@ impl App {
             }
             KeyCode::Char('q') => AppAction::Quit,
             KeyCode::Char('r') => AppAction::Rewind,
-            KeyCode::Char('c') => AppAction::Commit,
+            KeyCode::Char(' ') => {
+                if let Some(item) = review.items.get_mut(review.selected_index) {
+                    item.selected = !item.selected;
+                }
+                AppAction::None
+            }
+            KeyCode::Char('c') => {
+                if review.items.is_empty() {
+                    review.status_banner = Some(
+                        "No file changes to commit. Press r to rewind or q to quit.".to_owned(),
+                    );
+                    return AppAction::None;
+                }
+                match review.build_selection() {
+                    Some(sel) => AppAction::Commit(sel),
+                    None => {
+                        review.status_banner = Some(
+                            "No files selected. Press Space to select files or r to rewind."
+                                .to_owned(),
+                        );
+                        AppAction::None
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if review.selected_index > 0 {
+                    review.selected_index -= 1;
+                    review.diff_scroll = 0;
+                }
+                AppAction::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if review.selected_index + 1 < review.items.len() {
+                    review.selected_index += 1;
+                    review.diff_scroll = 0;
+                }
+                AppAction::None
+            }
+            KeyCode::PageDown => {
+                review.diff_scroll = review.diff_scroll.saturating_add(5);
+                AppAction::None
+            }
+            KeyCode::PageUp => {
+                review.diff_scroll = review.diff_scroll.saturating_sub(5);
+                AppAction::None
+            }
             _ => AppAction::None,
         }
     }

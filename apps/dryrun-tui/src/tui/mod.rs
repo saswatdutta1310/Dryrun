@@ -11,11 +11,12 @@ use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyEventKind};
 use dryrun_agent::{AgentError, AgentOutcome, CancelHandle, run_task_with_cancel};
-use dryrun_api::{Selection, ShadowEngine};
+use dryrun_api::{ShadowEngine, TxId};
 use dryrun_core::WorkspaceEngine;
 
 use crate::cli::CliError;
 use crate::llm::resolve_provider_from_env;
+use crate::render::build_review_card;
 use crate::tui::app::{App, AppAction};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::ui::draw;
@@ -54,31 +55,44 @@ pub fn run_tui(root: PathBuf, engine: WorkspaceEngine) -> Result<(), CliError> {
 
             match outcome_res {
                 Ok(outcome) => {
-                    app.enter_review_from_outcome(&outcome);
+                    enter_review_or_error(
+                        &mut app,
+                        engine_slot.as_ref(),
+                        outcome.tx,
+                        |app, card| {
+                            app.enter_review_from_outcome(card, &outcome);
+                        },
+                    );
                 }
                 Err(AgentError::Cancelled { tx }) => {
-                    app.enter_review_partial(
-                        tx,
-                        format!("Task cancelled; {tx} is in PREVIEW for review or rewind."),
-                    );
+                    enter_review_or_error(&mut app, engine_slot.as_ref(), tx, |app, card| {
+                        app.enter_review_partial(
+                            card,
+                            format!("Task cancelled; {tx} is in PREVIEW for review or rewind."),
+                        );
+                    });
                 }
                 Err(AgentError::StepLimitExceeded { tx, max_steps }) => {
-                    app.enter_review_partial(
-                        tx,
-                        format!("Step limit ({max_steps}) reached; {tx} is in PREVIEW."),
-                    );
+                    enter_review_or_error(&mut app, engine_slot.as_ref(), tx, |app, card| {
+                        app.enter_review_partial(
+                            card,
+                            format!("Step limit ({max_steps}) reached; {tx} is in PREVIEW."),
+                        );
+                    });
                 }
                 Err(AgentError::TokenLimitExceeded {
                     tx,
                     used,
                     max_tokens,
                 }) => {
-                    app.enter_review_partial(
-                        tx,
-                        format!(
-                            "Token limit exceeded ({used} > {max_tokens}); {tx} is in PREVIEW."
-                        ),
-                    );
+                    enter_review_or_error(&mut app, engine_slot.as_ref(), tx, |app, card| {
+                        app.enter_review_partial(
+                            card,
+                            format!(
+                                "Token limit exceeded ({used} > {max_tokens}); {tx} is in PREVIEW."
+                            ),
+                        );
+                    });
                 }
                 Err(err) => {
                     let history = engine_slot
@@ -170,21 +184,31 @@ pub fn run_tui(root: PathBuf, engine: WorkspaceEngine) -> Result<(), CliError> {
                         app.return_to_task_input(Some(msg), history);
                     }
                 }
-                AppAction::Commit => {
-                    if let (Some(eng), Some(review)) = (&mut engine_slot, &app.review) {
+                AppAction::Commit(selection) => {
+                    if let (Some(eng), Some(review)) = (&mut engine_slot, &mut app.review) {
                         let tx = review.tx;
-                        let msg = match eng.commit(tx, &Selection::All) {
+                        match eng.commit(tx, &selection) {
                             Ok(report) if report.conflicts.is_empty() => {
-                                format!("Committed {} file(s) from {tx}.", report.committed.len())
+                                let msg = format!(
+                                    "Committed {} file(s) from {tx} (skipped {}).",
+                                    report.committed.len(),
+                                    report.skipped.len()
+                                );
+                                let history = eng.history().unwrap_or_default();
+                                app.return_to_task_input(Some(msg), history);
                             }
-                            Ok(report) => format!(
-                                "Commit blocked by {} conflict(s) in {tx}.",
-                                report.conflicts.len()
-                            ),
-                            Err(e) => format!("Commit failed for {tx}: {e}"),
-                        };
-                        let history = eng.history().unwrap_or_default();
-                        app.return_to_task_input(Some(msg), history);
+                            Ok(report) => {
+                                let paths: Vec<&str> =
+                                    report.conflicts.iter().map(|c| c.path.as_str()).collect();
+                                review.status_banner = Some(format!(
+                                    "Commit blocked by conflict(s) at: {}. Press r to rewind.",
+                                    paths.join(", ")
+                                ));
+                            }
+                            Err(e) => {
+                                review.status_banner = Some(format!("Commit failed for {tx}: {e}"));
+                            }
+                        }
                     }
                 }
             }
@@ -196,6 +220,31 @@ pub fn run_tui(root: PathBuf, engine: WorkspaceEngine) -> Result<(), CliError> {
     }
 
     Ok(())
+}
+
+fn enter_review_or_error(
+    app: &mut App,
+    engine: Option<&WorkspaceEngine>,
+    tx: TxId,
+    on_card: impl FnOnce(&mut App, crate::render::ReviewCard),
+) {
+    let Some(eng) = engine else {
+        app.return_to_task_input(
+            Some("Engine unavailable after task.".to_owned()),
+            Vec::new(),
+        );
+        return;
+    };
+    match build_review_card(eng, tx) {
+        Ok(card) => on_card(app, card),
+        Err(err) => {
+            let history = eng.history().unwrap_or_default();
+            app.return_to_task_input(
+                Some(format!("Failed to build review card for {tx}: {err}")),
+                history,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -295,5 +344,94 @@ mod tests {
             AppAction::CancelTask
         );
         assert!(cancel.is_cancelled());
+    }
+
+    #[test]
+    fn review_view_renders_diffs_risks_and_handles_select_commit_rewind() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use dryrun_agent::AgentOutcome;
+        use dryrun_api::{RelPath, Selection, ShadowEngine, TxState};
+        use dryrun_core::{StoreConfig, WorkspaceEngine};
+        use dryrun_llm::TokenUsage;
+
+        use super::build_review_card;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "dryrun_tui_review_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let root = base.join("root");
+        let data = base.join("data");
+        let _ = fs::create_dir_all(&root);
+        let _ = fs::create_dir_all(&data);
+        let _ = fs::write(root.join("notes.txt"), b"hello\n");
+
+        let mut engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)
+            .unwrap_or_else(|e| panic!("open engine: {e}"));
+        let tx = engine.begin().unwrap_or_else(|e| panic!("begin: {e}"));
+        engine
+            .write(
+                tx,
+                &RelPath::new("notes.txt").unwrap_or_else(|e| panic!("relpath: {e}")),
+                b"hello\nAKIAIOSFODNN7EXAMPLE\n",
+            )
+            .unwrap_or_else(|e| panic!("write notes: {e}"));
+        engine
+            .write(
+                tx,
+                &RelPath::new("extra.txt").unwrap_or_else(|e| panic!("relpath: {e}")),
+                b"new file\n",
+            )
+            .unwrap_or_else(|e| panic!("write extra: {e}"));
+
+        let card = build_review_card(&engine, tx).unwrap_or_else(|e| panic!("card: {e}"));
+        let outcome = AgentOutcome {
+            tx,
+            final_state: TxState::Preview,
+            steps_taken: 2,
+            total_tokens: TokenUsage::default(),
+            assistant_message: "Updated notes and added extra.".to_owned(),
+            changes: Vec::new(),
+        };
+
+        let mut app = App::new(root.clone(), Vec::new());
+        app.enter_review_from_outcome(card, &outcome);
+        assert_eq!(app.screen, Screen::Review);
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal =
+            Terminal::new(backend).unwrap_or_else(|e| panic!("test backend failed: {e}"));
+        terminal
+            .draw(|f| draw(f, &app))
+            .unwrap_or_else(|e| panic!("draw review failed: {e}"));
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("[REVIEW]"));
+        assert!(rendered.contains("[RISK]"));
+        assert!(rendered.contains("extra.txt"));
+        assert!(rendered.contains("notes.txt"));
+        assert!(!rendered.contains("AKIAIOSFODNN7EXAMPLE"));
+
+        // Space toggles the first item off; 'c' commits only the remaining selected item.
+        assert_eq!(app.handle_key(key(KeyCode::Char(' '))), AppAction::None);
+        let action = app.handle_key(key(KeyCode::Char('c')));
+        match action {
+            AppAction::Commit(Selection::Paths(paths)) => {
+                assert_eq!(paths.len(), 1);
+            }
+            other => panic!("expected partial Selection::Paths commit, got {other:?}"),
+        }
+
+        // 'r' triggers rewind and 'q' quits.
+        assert_eq!(app.handle_key(key(KeyCode::Char('r'))), AppAction::Rewind);
+        assert_eq!(app.handle_key(key(KeyCode::Char('q'))), AppAction::Quit);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
