@@ -556,4 +556,63 @@ mod tests {
                 .any(|f| f["kind"] == "blocked_access" && f["path"] == ".env")
         );
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn undo_creates_new_transaction_ready_for_preview() {
+        let (_dir, state) = test_state();
+        {
+            let mut eng = state.engine.lock().await;
+            let tx = eng.begin().unwrap_or_else(|e| panic!("begin: {e}"));
+            eng.write(
+                tx,
+                &RelPath::new("hello.txt").unwrap_or_else(|e| panic!("relpath: {e}")),
+                b"hello\n",
+            )
+            .unwrap_or_else(|e| panic!("write: {e}"));
+            eng.commit(tx, &dryrun_api::Selection::All)
+                .unwrap_or_else(|e| panic!("commit: {e}"));
+        }
+
+        let app = build_router(state);
+        let undo_req = Request::builder()
+            .method("POST")
+            .uri("/api/transactions/tx-1/undo")
+            .header(header::HOST, "127.0.0.1:43210")
+            .header(header::AUTHORIZATION, "Bearer test-secret-token-123456")
+            .body(Body::empty())
+            .unwrap_or_else(|e| panic!("build undo req: {e}"));
+        let undo_resp = app
+            .clone()
+            .oneshot(undo_req)
+            .await
+            .unwrap_or_else(|e| panic!("oneshot undo: {e}"));
+        assert_eq!(undo_resp.status(), StatusCode::OK);
+        let undo_body = to_bytes(undo_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap_or_else(|e| panic!("read undo body: {e}"));
+        let undo_json: serde_json::Value =
+            serde_json::from_slice(&undo_body).unwrap_or_else(|e| panic!("undo json: {e}"));
+        assert_eq!(undo_json["txId"], "tx-2");
+        assert_eq!(undo_json["state"], "PREVIEW");
+
+        let state_req = Request::builder()
+            .uri("/api/state")
+            .header(header::HOST, "127.0.0.1:43210")
+            .header(header::AUTHORIZATION, "Bearer test-secret-token-123456")
+            .body(Body::empty())
+            .unwrap_or_else(|e| panic!("build state req: {e}"));
+        let state_resp = app
+            .oneshot(state_req)
+            .await
+            .unwrap_or_else(|e| panic!("oneshot state: {e}"));
+        assert_eq!(state_resp.status(), StatusCode::OK);
+        let state_body = to_bytes(state_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap_or_else(|e| panic!("read state body: {e}"));
+        let state_json: serde_json::Value =
+            serde_json::from_slice(&state_body).unwrap_or_else(|e| panic!("state json: {e}"));
+        assert_eq!(state_json["activeTask"]["status"], "preview");
+        assert_eq!(state_json["transaction"]["id"], "tx-2");
+        assert_eq!(state_json["transaction"]["state"], "PREVIEW");
+    }
 }

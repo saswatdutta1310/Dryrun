@@ -414,6 +414,15 @@ pub async fn undo_tx(
         Ok(id) => id,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
+    if let Ok(st) = engine.status(undo_id)
+        && st.state == TxState::Running
+    {
+        let _ = engine.store_mut().transition(undo_id, TxState::Preview);
+    }
+    let undo_state = engine
+        .status(undo_id)
+        .map(|s| s.state.to_string())
+        .unwrap_or_else(|_| "PREVIEW".to_owned());
 
     let mut task_guard = state.task_state.lock().await;
     task_guard.status = "preview".to_owned();
@@ -423,6 +432,7 @@ pub async fn undo_tx(
     Json(serde_json::json!({
         "ok": true,
         "txId": undo_id.to_string(),
+        "state": undo_state,
     }))
     .into_response()
 }

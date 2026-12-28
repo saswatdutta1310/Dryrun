@@ -378,7 +378,7 @@ pub fn render_ack(
         ("resolve", Some(p), _) => format!("{tag} Resolved conflict at '{p}' in {tx}."),
         ("rollback", _, _) => format!("{tag} Rolled back {tx}."),
         ("undo", _, Some(orig)) => format!(
-            "{tag} Created undo transaction {tx} for {orig}. Run 'dryrun preview --tx {tx}' to review."
+            "{tag} Created undo transaction {tx} for {orig} (ready for preview). Run 'dryrun preview --tx {tx}' to review."
         ),
         _ => format!("{tag} {command} {tx}."),
     }

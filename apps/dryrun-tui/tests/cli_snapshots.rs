@@ -107,7 +107,7 @@ Document Diffs:
     let undo_out = exec(&["undo", "tx-1"], &mut engine, "", cfg)?;
     assert_eq!(
         undo_out,
-        "[OK] Created undo transaction tx-2 for tx-1. Run 'dryrun preview --tx tx-2' to review.\n"
+        "[OK] Created undo transaction tx-2 for tx-1 (ready for preview). Run 'dryrun preview --tx tx-2' to review.\n"
     );
 
     let rollback_out = exec(&["rollback", "--tx", "tx-2"], &mut engine, "", cfg)?;

@@ -738,6 +738,9 @@ mod tests {
         // Undo committed tx-1 creates tx-2.
         let undo_out = run(&["undo", "tx-1"], &mut engine, "")?;
         assert!(undo_out.contains("tx-2"));
+        assert!(undo_out.contains("ready for preview"));
+        let preview_undo = run(&["preview", "--tx", "tx-2"], &mut engine, "")?;
+        assert!(preview_undo.contains("=== Review Card: tx-2 ==="));
 
         // Rollback tx-2.
         let rb_out = run(&["rollback", "--tx", "tx-2"], &mut engine, "")?;
