@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 dirs = "6"
 dryrun-api = { path = "../dryrun-api" }
+reflink-copy = "0.1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 

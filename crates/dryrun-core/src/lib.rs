@@ -1,3 +1,4 @@
+pub mod blob;
 pub mod event;
 pub mod jail;
 pub mod manifest;
@@ -6,6 +7,7 @@ pub mod policy;
 pub mod state;
 pub mod store;
 
+pub use blob::{BlobHash, BlobStore};
 pub use event::{EVENT_KIND_STATE_TRANSITION, TxEvent};
 pub use jail::RootJail;
 pub use manifest::{
