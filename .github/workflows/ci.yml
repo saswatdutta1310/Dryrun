@@ -39,3 +39,6 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace
+
+      - name: Run crash recovery tests
+        run: cargo test -p dryrun-core --features failpoints
