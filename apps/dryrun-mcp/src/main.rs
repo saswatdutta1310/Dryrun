@@ -9,6 +9,20 @@ use rmcp::ServiceExt;
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "dryrun-mcp — MCP stdio server for dryrun shadow workspaces\n\
+             Usage: dryrun-mcp --root <folder> [--root <folder>...] [--data-dir <dir>]\n\
+             Flags: --root <folder>, --data-dir <dir>, --help, --version"
+        );
+        return;
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("dryrun-mcp {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     let (roots, data_dir) = match parse_args(&args) {
         Ok(parsed) => parsed,
         Err(msg) => {
