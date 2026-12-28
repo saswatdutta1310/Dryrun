@@ -91,7 +91,7 @@ function renderStageBody(stageId) {
         <div class="demo-card">
           <div class="demo-card__label">Partial commit</div>
           <div class="demo-result-title">Committed 2 file(s) from tx-1 · skipped 1 file(s)</div>
-          <p class="demo-muted">Atomic commit verified workspace locks and checksums before writing.</p>
+          <p class="demo-muted">Journaled commit verified workspace locks and checksums before writing.</p>
           <ul class="demo-files">
             <li class="is-selected"><span class="tag-add">[APPLIED]</span> notes.txt</li>
             <li class="is-selected"><span class="tag-add">[APPLIED]</span> receipts/2025-01_cafe.pdf</li>
