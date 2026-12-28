@@ -1,6 +1,8 @@
 mod migrations;
+pub mod state;
 pub mod store;
 
+pub use state::{ALL_STATES, is_transition_allowed, validate_transition};
 pub use store::{Store, StoreConfig, default_data_dir};
 
 #[must_use]

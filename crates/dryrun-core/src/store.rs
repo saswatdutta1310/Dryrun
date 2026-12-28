@@ -5,6 +5,7 @@ use dryrun_api::{Error, TxId, TxState};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::migrations;
+use crate::state::validate_transition;
 
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 const DB_FILE_NAME: &str = "dryrun.db";
@@ -194,6 +195,53 @@ impl Store {
             Some(s) => parse_state(&s),
             None => Err(Error::TxNotFound(id)),
         }
+    }
+
+    /// Transitions transaction `id` to `to`, enforcing allowed state transitions.
+    pub fn transition(&mut self, id: TxId, to: TxState) -> Result<TxState, Error> {
+        let raw_id = i64::try_from(id.as_u64()).map_err(|_| Error::TxNotFound(id))?;
+        let now = unix_timestamp_secs()?;
+
+        let db_tx = self.conn.transaction().map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to begin sqlite transaction: {e}"),
+        })?;
+
+        let current_str: Option<String> = db_tx
+            .query_row(
+                "SELECT state FROM transactions WHERE id = ?1",
+                [raw_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to query transaction {id}: {e}"),
+            })?;
+
+        let from = match current_str {
+            Some(s) => parse_state(&s)?,
+            None => return Err(Error::TxNotFound(id)),
+        };
+
+        validate_transition(id, from, to)?;
+
+        db_tx
+            .execute(
+                "UPDATE transactions SET state = ?1, updated_at = ?2 WHERE id = ?3",
+                params![state_to_str(to), now, raw_id],
+            )
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to update state for {id}: {e}"),
+            })?;
+
+        db_tx.commit().map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to commit state transition for {id}: {e}"),
+        })?;
+
+        Ok(to)
     }
 
     #[cfg(test)]
@@ -417,5 +465,83 @@ mod tests {
 
         // Sibling root with shared string prefix -> allowed.
         assert!(store.create_transaction(&sibling).is_ok());
+
+        // Transition tx1 to a terminal state, then creating a new tx on root succeeds.
+        assert_eq!(
+            store.transition(tx1, TxState::RolledBack),
+            Ok(TxState::RolledBack)
+        );
+        assert!(store.create_transaction(&root).is_ok());
+    }
+
+    #[test]
+    fn store_enforces_every_allowed_and_refused_transition() {
+        use crate::state::{ALL_STATES, is_transition_allowed};
+        use dryrun_api::{Error, TxId};
+
+        fn reach_state(store: &mut Store, root: &std::path::Path, target: TxState) -> TxId {
+            let tx = store
+                .create_transaction(root)
+                .unwrap_or_else(|e| panic!("create tx: {e}"));
+            let path: &[TxState] = match target {
+                TxState::Begin => &[],
+                TxState::Running => &[TxState::Running],
+                TxState::Preview => &[TxState::Running, TxState::Preview],
+                TxState::Preflight => &[TxState::Running, TxState::Preflight],
+                TxState::Committing => &[TxState::Running, TxState::Preflight, TxState::Committing],
+                TxState::Committed => &[
+                    TxState::Running,
+                    TxState::Preflight,
+                    TxState::Committing,
+                    TxState::Committed,
+                ],
+                TxState::RolledBack => &[TxState::RolledBack],
+                TxState::Conflict => &[TxState::Running, TxState::Preflight, TxState::Conflict],
+            };
+            for &step in path {
+                store
+                    .transition(tx, step)
+                    .unwrap_or_else(|e| panic!("reach {target} via {step}: {e}"));
+            }
+            tx
+        }
+
+        let (_dir, mut store) = test_store();
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+
+        // Missing transaction returns TxNotFound.
+        assert_eq!(
+            store.transition(TxId::new(9999), TxState::Running),
+            Err(Error::TxNotFound(TxId::new(9999)))
+        );
+
+        let mut idx = 0usize;
+        for from in ALL_STATES {
+            for to in ALL_STATES {
+                idx += 1;
+                let root = workspace.path().join(format!("ws-{idx}"));
+                let tx = reach_state(&mut store, &root, from);
+                let result = store.transition(tx, to);
+
+                if is_transition_allowed(from, to) {
+                    assert_eq!(result, Ok(to), "expected {from} -> {to} to succeed");
+                    assert_eq!(store.transaction_state(tx), Ok(to));
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(Error::InvalidState { id, state, .. })
+                                if id == tx && state == from
+                        ),
+                        "expected InvalidState for {from} -> {to}, got {result:?}"
+                    );
+                    assert_eq!(
+                        store.transaction_state(tx),
+                        Ok(from),
+                        "refused transition {from} -> {to} must not mutate state"
+                    );
+                }
+            }
+        }
     }
 }
