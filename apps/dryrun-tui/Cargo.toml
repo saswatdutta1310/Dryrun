@@ -1,0 +1,17 @@
+[package]
+name = "dryrun-tui"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "dryrun"
+path = "src/main.rs"
+
+[dependencies]
+dryrun-api = { path = "../../crates/dryrun-api" }
+
+[lints]
+workspace = true

@@ -1,0 +1,466 @@
+//! CLI argument parsing and command execution against [`ShadowEngine`].
+
+use std::collections::BTreeSet;
+use std::env;
+use std::io::{BufRead, Write};
+
+use dryrun_api::{Error, RelPath, Resolution, Selection, ShadowEngine, TxId};
+
+use crate::render::{
+    format_engine_error, render_begin, render_commit_report, render_history, render_status,
+};
+
+/// Output formatting configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OutputConfig {
+    /// Emit machine-readable JSON instead of human-readable text.
+    pub json: bool,
+    /// Disable ANSI color escape sequences (`NO_COLOR` or `--no-color`).
+    pub no_color: bool,
+}
+
+impl OutputConfig {
+    /// Builds an [`OutputConfig`] honoring `NO_COLOR` from the environment.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let no_color = env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        Self {
+            json: false,
+            no_color,
+        }
+    }
+}
+
+/// Actionable CLI error stating what happened and what to do next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliError {
+    /// Description of what went wrong.
+    pub what: String,
+    /// Concrete next step for the user.
+    pub next: String,
+}
+
+impl CliError {
+    /// Creates a new [`CliError`].
+    #[must_use]
+    pub fn new(what: impl Into<String>, next: impl Into<String>) -> Self {
+        Self {
+            what: what.into(),
+            next: next.into(),
+        }
+    }
+
+    /// Formats and writes the error to `writer`.
+    pub fn write_to(&self, writer: &mut dyn Write, config: &OutputConfig) -> std::io::Result<()> {
+        let _ = config;
+        writeln!(writer, "[ERROR] {} Next: {}", self.what, self.next)
+    }
+}
+
+impl From<Error> for CliError {
+    fn from(err: Error) -> Self {
+        let (what, next) = format_engine_error(&err);
+        Self { what, next }
+    }
+}
+
+/// Executes a single CLI invocation against `engine` using the provided I/O streams.
+pub fn run_with_io(
+    args: &[String],
+    engine: &mut dyn ShadowEngine,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+    base_config: &OutputConfig,
+) -> Result<(), CliError> {
+    let mut config = *base_config;
+    let mut yes = false;
+    let mut tx_override: Option<TxId> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut only: Vec<String> = Vec::new();
+    let mut exclude: Vec<String> = Vec::new();
+    let mut resolution_flag: Option<Resolution> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => config.json = true,
+            "--no-color" => config.no_color = true,
+            "--yes" | "-y" => yes = true,
+            "--keep-mine" => resolution_flag = Some(Resolution::KeepMine),
+            "--keep-agent" => resolution_flag = Some(Resolution::KeepAgent),
+            "--keep-both" => resolution_flag = Some(Resolution::KeepBoth),
+            "--tx" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| {
+                    CliError::new(
+                        "Missing transaction ID after '--tx'.",
+                        "Pass a transaction ID like '--tx tx-1' or '--tx 1'.",
+                    )
+                })?;
+                tx_override = Some(parse_tx_id(raw)?);
+            }
+            "--only" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| {
+                    CliError::new(
+                        "Missing path after '--only'.",
+                        "Pass a relative path, e.g. '--only notes.txt'.",
+                    )
+                })?;
+                only.push(raw.clone());
+            }
+            "--exclude" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| {
+                    CliError::new(
+                        "Missing path after '--exclude'.",
+                        "Pass a relative path, e.g. '--exclude secret.txt'.",
+                    )
+                })?;
+                exclude.push(raw.clone());
+            }
+            "-h" | "--help" => {
+                write_help(output).map_err(io_err)?;
+                return Ok(());
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::new(
+                    format!("Unknown flag '{other}'."),
+                    "Run 'dryrun --help' to see supported flags.",
+                ));
+            }
+            other => positional.push(other.to_owned()),
+        }
+        i += 1;
+    }
+
+    let Some(cmd) = positional.first().map(String::as_str) else {
+        write_help(output).map_err(io_err)?;
+        return Ok(());
+    };
+
+    match cmd {
+        "begin" => {
+            let tx = engine.begin()?;
+            writeln!(output, "{}", render_begin(tx, &config)).map_err(io_err)?;
+        }
+        "status" => {
+            let tx = resolve_tx(engine, tx_override)?;
+            let status = engine.status(tx)?;
+            writeln!(output, "{}", render_status(&status, &config)).map_err(io_err)?;
+        }
+        "write" => {
+            let (raw_path, contents) = match (positional.get(1), positional.get(2)) {
+                (Some(p), Some(c)) => (p, c),
+                _ => {
+                    return Err(CliError::new(
+                        "Command 'write' requires <path> and <contents>.",
+                        "Run 'dryrun write <path> <contents>'.",
+                    ));
+                }
+            };
+            let tx = resolve_tx(engine, tx_override)?;
+            let path = RelPath::new(raw_path)?;
+            engine.write(tx, &path, contents.as_bytes())?;
+            writeln!(output, "[OK] Wrote '{}' in {tx}.", path.as_str()).map_err(io_err)?;
+        }
+        "rm" => {
+            let raw_path = positional.get(1).ok_or_else(|| {
+                CliError::new("Command 'rm' requires <path>.", "Run 'dryrun rm <path>'.")
+            })?;
+            let tx = resolve_tx(engine, tx_override)?;
+            let path = RelPath::new(raw_path)?;
+            engine.delete(tx, &path)?;
+            writeln!(
+                output,
+                "[OK] Marked '{}' for removal in {tx}.",
+                path.as_str()
+            )
+            .map_err(io_err)?;
+        }
+        "mv" => {
+            let (raw_from, raw_to) = match (positional.get(1), positional.get(2)) {
+                (Some(f), Some(t)) => (f, t),
+                _ => {
+                    return Err(CliError::new(
+                        "Command 'mv' requires <from> and <to>.",
+                        "Run 'dryrun mv <from> <to>'.",
+                    ));
+                }
+            };
+            let tx = resolve_tx(engine, tx_override)?;
+            let from = RelPath::new(raw_from)?;
+            let to = RelPath::new(raw_to)?;
+            engine.rename(tx, &from, &to)?;
+            writeln!(
+                output,
+                "[OK] Renamed '{}' -> '{}' in {tx}.",
+                from.as_str(),
+                to.as_str()
+            )
+            .map_err(io_err)?;
+        }
+        "preview" => {
+            let tx = resolve_tx(engine, tx_override)?;
+            let changes = engine.changes(tx)?;
+            writeln!(
+                output,
+                "[PREVIEW] {tx}: {} pending change(s).",
+                changes.len()
+            )
+            .map_err(io_err)?;
+        }
+        "commit" => {
+            let tx = resolve_tx(engine, tx_override)?;
+            let selection = build_selection(engine, tx, &only, &exclude)?;
+
+            if !yes {
+                if config.json {
+                    return Err(CliError::new(
+                        "Commit confirmation is required in non-interactive JSON mode.",
+                        "Re-run with '--yes' after reviewing 'dryrun preview --json'.",
+                    ));
+                }
+                write!(output, "Commit changes for {tx}? [y/N]: ").map_err(io_err)?;
+                output.flush().map_err(io_err)?;
+                let mut answer = String::new();
+                input.read_line(&mut answer).map_err(io_err)?;
+                let trimmed = answer.trim();
+                if !trimmed.eq_ignore_ascii_case("y") && !trimmed.eq_ignore_ascii_case("yes") {
+                    writeln!(
+                        output,
+                        "[CANCELLED] Commit aborted for {tx}. Re-run with '--yes' to confirm non-interactively."
+                    )
+                    .map_err(io_err)?;
+                    return Ok(());
+                }
+            }
+
+            let report = engine.commit(tx, &selection)?;
+            writeln!(output, "{}", render_commit_report(&report, &config)).map_err(io_err)?;
+        }
+        "resolve" => {
+            let raw_path = positional.get(1).ok_or_else(|| {
+                CliError::new(
+                    "Command 'resolve' requires <path>.",
+                    "Run 'dryrun resolve <path> --keep-mine|--keep-agent|--keep-both'.",
+                )
+            })?;
+            let resolution = resolution_flag.ok_or_else(|| {
+                CliError::new(
+                    format!("No resolution strategy provided for '{raw_path}'."),
+                    "Pass one of '--keep-mine', '--keep-agent', or '--keep-both'.",
+                )
+            })?;
+            let tx = resolve_tx(engine, tx_override)?;
+            let path = RelPath::new(raw_path)?;
+            engine.resolve(tx, &path, resolution)?;
+            writeln!(
+                output,
+                "[OK] Resolved conflict at '{}' in {tx}.",
+                path.as_str()
+            )
+            .map_err(io_err)?;
+        }
+        "rollback" => {
+            let tx = resolve_tx(engine, tx_override)?;
+            engine.rollback(tx)?;
+            writeln!(output, "[OK] Rolled back {tx}.").map_err(io_err)?;
+        }
+        "undo" => {
+            let target_tx = match positional.get(1) {
+                Some(raw) => parse_tx_id(raw)?,
+                None => match tx_override {
+                    Some(id) => id,
+                    None => {
+                        return Err(CliError::new(
+                            "Command 'undo' requires a committed transaction ID.",
+                            "Run 'dryrun history' to find a committed transaction ID, then run 'dryrun undo <tx-id>'.",
+                        ));
+                    }
+                },
+            };
+            let undo_tx = engine.undo(target_tx)?;
+            writeln!(
+                output,
+                "[OK] Created undo transaction {undo_tx} for {target_tx}. Run 'dryrun preview --tx {undo_tx}' to review."
+            )
+            .map_err(io_err)?;
+        }
+        "history" => {
+            let records = engine.history()?;
+            write!(output, "{}", render_history(&records, &config)).map_err(io_err)?;
+        }
+        other => {
+            return Err(CliError::new(
+                format!("Unknown command '{other}'."),
+                "Run 'dryrun --help' to see available commands.",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_tx(engine: &dyn ShadowEngine, tx_override: Option<TxId>) -> Result<TxId, CliError> {
+    if let Some(tx) = tx_override {
+        return Ok(tx);
+    }
+    let history = engine.history()?;
+    history
+        .iter()
+        .rev()
+        .find(|rec| !rec.state.is_terminal())
+        .map(|rec| rec.id)
+        .ok_or_else(|| {
+            CliError::new(
+                "No active transaction found.",
+                "Run 'dryrun begin' to start a new transaction, or pass '--tx <id>'.",
+            )
+        })
+}
+
+fn parse_tx_id(raw: &str) -> Result<TxId, CliError> {
+    let digits = raw.strip_prefix("tx-").unwrap_or(raw);
+    digits.parse::<u64>().map(TxId::new).map_err(|_| {
+        CliError::new(
+            format!("Invalid transaction ID '{raw}'."),
+            "Pass a numeric ID like '1' or 'tx-1'.",
+        )
+    })
+}
+
+fn build_selection(
+    engine: &dyn ShadowEngine,
+    tx: TxId,
+    only: &[String],
+    exclude: &[String],
+) -> Result<Selection, CliError> {
+    if only.is_empty() && exclude.is_empty() {
+        return Ok(Selection::All);
+    }
+
+    let mut excluded = BTreeSet::new();
+    for raw in exclude {
+        excluded.insert(RelPath::new(raw)?);
+    }
+
+    if !only.is_empty() {
+        let mut selected = Vec::new();
+        for raw in only {
+            let rel = RelPath::new(raw)?;
+            if !excluded.contains(&rel) {
+                selected.push(rel);
+            }
+        }
+        return Ok(Selection::Paths(selected));
+    }
+
+    let changes = engine.changes(tx)?;
+    let selected = changes
+        .into_iter()
+        .map(|c| c.path().clone())
+        .filter(|p| !excluded.contains(p))
+        .collect();
+    Ok(Selection::Paths(selected))
+}
+
+fn write_help(output: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(
+        output,
+        "dryrun — shadow workspace transaction CLI\n\
+         Commands: begin, status, write, rm, mv, preview, commit, resolve, rollback, undo, history\n\
+         Flags: --tx <id>, --only <path>, --exclude <path>, --yes, --json, --no-color"
+    )
+}
+
+fn io_err(err: std::io::Error) -> CliError {
+    CliError::new(
+        format!("I/O failure: {err}."),
+        "Check terminal output permissions and retry.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::InMemoryEngine;
+    use std::io::Cursor;
+
+    fn run(
+        args: &[&str],
+        engine: &mut InMemoryEngine,
+        stdin_data: &str,
+    ) -> Result<String, CliError> {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let mut input = Cursor::new(stdin_data.as_bytes());
+        let mut output = Vec::new();
+        let cfg = OutputConfig {
+            json: false,
+            no_color: true,
+        };
+        run_with_io(&owned, engine, &mut input, &mut output, &cfg)?;
+        Ok(String::from_utf8_lossy(&output).into_owned())
+    }
+
+    #[test]
+    fn supports_full_transaction_lifecycle_and_selection() -> Result<(), CliError> {
+        let mut engine = InMemoryEngine::new();
+        assert!(run(&["begin"], &mut engine, "")?.contains("tx-1"));
+        run(&["write", "a.txt", "hello"], &mut engine, "")?;
+        run(&["write", "b.txt", "skip-me"], &mut engine, "")?;
+        run(&["mv", "b.txt", "c.txt"], &mut engine, "")?;
+
+        // Without --yes and answering 'n', commit cancels.
+        let cancelled = run(&["commit"], &mut engine, "n\n")?;
+        assert!(cancelled.contains("[CANCELLED]"));
+        assert!(engine.host_files().is_empty());
+
+        // Commit only a.txt with --yes.
+        let committed = run(&["commit", "--only", "a.txt", "--yes"], &mut engine, "")?;
+        assert!(committed.contains("committed 1 file(s), skipped 1 file(s)"));
+        assert!(engine.host_files().contains_key(&RelPath::new("a.txt")?));
+        assert!(!engine.host_files().contains_key(&RelPath::new("c.txt")?));
+
+        // Undo committed tx-1 creates tx-2.
+        let undo_out = run(&["undo", "tx-1"], &mut engine, "")?;
+        assert!(undo_out.contains("tx-2"));
+
+        // Rollback tx-2.
+        let rb_out = run(&["rollback", "--tx", "tx-2"], &mut engine, "")?;
+        assert!(rb_out.contains("Rolled back tx-2"));
+
+        let hist = run(&["history"], &mut engine, "")?;
+        assert!(hist.contains("tx-1 [COMMITTED]"));
+        assert!(hist.contains("tx-2 [ROLLED_BACK]"));
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_conflicts_and_supports_rm_and_exclude() -> Result<(), CliError> {
+        let mut engine = InMemoryEngine::new();
+        let tx = engine.begin()?;
+        let p1 = RelPath::new("keep.txt")?;
+        let p2 = RelPath::new("drop.txt")?;
+        engine.write(tx, &p1, b"v1")?;
+        engine.write(tx, &p2, b"v2")?;
+        engine.commit(tx, &Selection::All)?;
+
+        run(&["begin"], &mut engine, "")?;
+        run(&["rm", "drop.txt"], &mut engine, "")?;
+        run(&["write", "keep.txt", "v2"], &mut engine, "")?;
+        engine.inject_conflict(TxId::new(2), p1)?;
+
+        let blocked = run(&["commit", "--yes"], &mut engine, "")?;
+        assert!(blocked.contains("[CONFLICT]"));
+
+        run(&["resolve", "keep.txt", "--keep-agent"], &mut engine, "")?;
+        let done = run(
+            &["commit", "--exclude", "drop.txt", "--yes"],
+            &mut engine,
+            "",
+        )?;
+        assert!(done.contains("committed 1 file(s), skipped 1 file(s)"));
+        Ok(())
+    }
+}
