@@ -138,6 +138,25 @@ The MCP server exposes shadow-only tools (`shadow_begin`, `shadow_read`, `shadow
 
 ---
 
+## Safety guarantees
+
+Everything listed below is covered by automated tests in this repository:
+
+- **Shadow isolation:** File writes, deletes, renames, rewinds, and rollbacks happen inside Dryrun's shadow store. Your real folder stays byte-for-byte unchanged until you run `commit`.
+- **Root jail & sensitive-path blocking:** Dryrun confines all file operations to the target folder, blocking path traversal (`..`), absolute paths, and symlinks or junctions that escape the folder. Access to `.env`, `.ssh`, `.vscode`, `.dryrun`, `.dryrun_stage`, `.dryrun_undo`, and `.git/hooks` (case-insensitive) is blocked.
+- **Agent sandbox & secret redaction:** The built-in AI runner only has shadow file tools—no shell execution, no network tools, and no commit tool. File contents read by the agent are wrapped in `[UNTRUSTED_FILE_DATA]` delimiters (with spoofed tags escaped), common tokens/private keys/passwords are redacted before event logs are saved to SQLite, and runaway loops are stopped at configurable step (default `16`) and token (default `100,000`) caps without discarding staged work.
+- **Conflict detection & undo:** If a real file changes outside Dryrun while you are previewing, `commit` detects the divergence (even same-size edits) and lets you choose `--keep-mine`, `--keep-agent`, or `--keep-both`. Committed transactions can be undone with `undo`, which stages an inverse transaction and refuses to silently overwrite newer external edits.
+- **Local web security:** `dryrun web` binds to `127.0.0.1` only, requires a 256-bit per-session token, validates `Host` and `Origin` headers against the local port, and serves responses with a strict `Content-Security-Policy`.
+
+## Honest limits
+
+- **Commit is crash-recoverable, not instantaneous:** Operating systems do not provide a single atomic syscall to update multiple files at once. During `commit`, Dryrun stages files in `.dryrun_stage/`, fsyncs them, writes a write-ahead journal (`tx_journal.json`) in `.dryrun_undo/`, backs up originals, and then applies the changes (`Staged` -> `BackingUp` -> `Applying` -> `Committed`). If power is lost or the process crashes mid-commit, partial state can exist on disk until Dryrun reopens the workspace and recovers to either the complete old state or the complete new state (tested via injected crash failpoints in `dryrun-core`).
+- **POSIX file locks are advisory:** On macOS and Linux, Dryrun uses `flock`, which is advisory—other applications that ignore `flock` are not prevented by the OS kernel from editing a file. To catch common desktop editors anyway, Dryrun also checks for Microsoft Office (`~$<name>`) and LibreOffice (`.~lock.<name>#`) lock files and re-hashes held file handles during preflight. (On Windows, files are opened with exclusive share mode.)
+- **One open transaction per folder:** Dryrun enforces a single open transaction per workspace root and rejects nested workspace roots to avoid overlapping shadow states.
+- **Bounded diffing and hashing:** Oversized text files and malformed/oversized `.xlsx` workbooks are bounded to avoid out-of-memory failures, and very large files use sampled hashing in the manifest.
+
+---
+
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
