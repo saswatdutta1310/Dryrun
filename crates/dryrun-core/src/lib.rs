@@ -18,7 +18,7 @@ pub use manifest::{
     EntryKind, ManifestEntry, SAMPLED_HASH_THRESHOLD_BYTES, scan_directory,
     scan_directory_with_threshold,
 };
-pub use policy::{ensure_not_sensitive, is_sensitive_path};
+pub use policy::{ensure_not_sensitive, ensure_writable_path, is_sensitive_path};
 pub use shadow::WorkspaceEngine;
 pub use state::{ALL_STATES, is_transition_allowed, validate_transition};
 pub use store::{Store, StoreConfig, default_data_dir};

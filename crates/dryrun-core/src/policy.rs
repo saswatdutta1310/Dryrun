@@ -55,6 +55,22 @@ pub fn ensure_not_sensitive(rel: &RelPath) -> Result<(), Error> {
     Ok(())
 }
 
+/// Rejects `rel` for write/delete/rename if it is sensitive or anywhere under `.git/`.
+pub fn ensure_writable_path(rel: &RelPath) -> Result<(), Error> {
+    ensure_not_sensitive(rel)?;
+    if rel
+        .as_str()
+        .split('/')
+        .any(|seg| seg.to_lowercase() == ".git")
+    {
+        return Err(Error::Engine {
+            path: Some(rel.clone()),
+            message: format!("writes under `.git/` (`{rel}`) are blocked"),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ensure_not_sensitive, is_sensitive_path};

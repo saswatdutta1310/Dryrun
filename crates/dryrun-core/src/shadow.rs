@@ -19,6 +19,7 @@ use crate::journal::{
 };
 use crate::lock::{LockGuard, acquire_locks};
 use crate::manifest::{EntryKind, SAMPLED_HASH_THRESHOLD_BYTES, hash_open_file};
+use crate::policy::ensure_writable_path;
 use crate::store::{
     Store, StoreConfig, normalize_root, parse_state, path_to_str, unix_timestamp_secs,
 };
@@ -73,6 +74,7 @@ impl Store {
         mode: Option<u32>,
     ) -> Result<(), Error> {
         self.ensure_writable_state(tx)?;
+        ensure_writable_path(path)?;
         let root = self.tx_root(tx)?;
         let jail = RootJail::new(&root)?;
         let abs_path = jail.resolve(path)?;
@@ -121,6 +123,7 @@ impl Store {
     /// Marks `path` as deleted via a whiteout in the shadow workspace, appending a checkpoint.
     pub fn delete(&mut self, tx: TxId, path: &RelPath) -> Result<(), Error> {
         self.ensure_writable_state(tx)?;
+        ensure_writable_path(path)?;
         let root = self.tx_root(tx)?;
         let jail = RootJail::new(&root)?;
         let abs_path = jail.resolve(path)?;
@@ -164,6 +167,8 @@ impl Store {
     /// Renames `from` to `to` in the shadow workspace, appending a checkpoint.
     pub fn rename(&mut self, tx: TxId, from: &RelPath, to: &RelPath) -> Result<(), Error> {
         self.ensure_writable_state(tx)?;
+        ensure_writable_path(from)?;
+        ensure_writable_path(to)?;
         if from == to {
             return Ok(());
         }
@@ -2751,5 +2756,42 @@ mod tests {
             & 0o777;
         assert_eq!(exec_mode_after_undo, 0o755);
         assert_eq!(priv_mode_after_undo, 0o600);
+    }
+
+    #[test]
+    fn blocks_writes_deletes_and_renames_under_git_directory() {
+        let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        std::fs::create_dir_all(workspace.path().join(".git"))
+            .unwrap_or_else(|e| panic!("mkdir .git: {e}"));
+        std::fs::write(workspace.path().join(".git/config"), b"[core]\n")
+            .unwrap_or_else(|e| panic!("write .git/config: {e}"));
+        std::fs::write(workspace.path().join("README.md"), b"hi")
+            .unwrap_or_else(|e| panic!("write README: {e}"));
+
+        let mut store =
+            Store::open(StoreConfig::new(data_dir.path())).unwrap_or_else(|e| panic!("open: {e}"));
+        let tx = store
+            .begin_at(workspace.path())
+            .unwrap_or_else(|e| panic!("begin: {e}"));
+
+        // Reading .git/config is still allowed, but writing/deleting/renaming under .git/ is blocked.
+        assert_eq!(
+            store.read(tx, &rel(".git/config"), ReadView::Shadow),
+            Ok(b"[core]\n".to_vec())
+        );
+        assert!(store.write(tx, &rel(".git/config"), b"evil").is_err());
+        assert!(store.write(tx, &rel("sub/.GIT/HEAD"), b"evil").is_err());
+        assert!(store.delete(tx, &rel(".git/config")).is_err());
+        assert!(
+            store
+                .rename(tx, &rel("README.md"), &rel(".git/evil"))
+                .is_err()
+        );
+        assert!(
+            store
+                .rename(tx, &rel(".git/config"), &rel("stolen_config"))
+                .is_err()
+        );
     }
 }
