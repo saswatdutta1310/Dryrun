@@ -172,9 +172,39 @@ fn hash_file(
         path: Some(rel.clone()),
         message: format!("unreadable file `{rel}`: {e}"),
     })?;
+    let (hash, is_sampled) = hash_open_file_with_size(&mut file, rel, size, sampled_threshold)?;
+    Ok((hash, is_sampled))
+}
 
+/// Re-hashes an already-open file handle from offset 0 using `sampled_threshold`.
+pub(crate) fn hash_open_file(
+    file: &mut File,
+    rel: &RelPath,
+    sampled_threshold: u64,
+) -> Result<(u64, [u8; 16], bool), Error> {
+    let size = file
+        .metadata()
+        .map_err(|e| Error::Engine {
+            path: Some(rel.clone()),
+            message: format!("failed to stat held file `{rel}`: {e}"),
+        })?
+        .len();
+    file.seek(SeekFrom::Start(0)).map_err(|e| Error::Engine {
+        path: Some(rel.clone()),
+        message: format!("failed to seek held file `{rel}`: {e}"),
+    })?;
+    let (hash, is_sampled) = hash_open_file_with_size(file, rel, size, sampled_threshold)?;
+    Ok((size, hash, is_sampled))
+}
+
+fn hash_open_file_with_size(
+    file: &mut File,
+    rel: &RelPath,
+    size: u64,
+    sampled_threshold: u64,
+) -> Result<([u8; 16], bool), Error> {
     if size > sampled_threshold {
-        let hash = hash_sampled(&mut file, size, rel)?;
+        let hash = hash_sampled(file, size, rel)?;
         return Ok((hash, true));
     }
 

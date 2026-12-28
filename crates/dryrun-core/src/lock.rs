@@ -41,6 +41,10 @@ impl LockGuard {
     pub fn locks_mut(&mut self) -> &mut [HeldFileLock] {
         &mut self.locks
     }
+
+    pub fn find_mut(&mut self, rel: &RelPath) -> Option<&mut HeldFileLock> {
+        self.locks.iter_mut().find(|l| l.rel_path() == rel)
+    }
 }
 
 /// Acquires locks for all `paths` in deterministic sorted order.

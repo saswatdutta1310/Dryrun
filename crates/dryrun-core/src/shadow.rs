@@ -4,14 +4,16 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use dryrun_api::{
-    Change, CheckpointId, Conflict, ConflictKind, Error, ReadView, RelPath, TxId, TxState,
+    Change, CheckpointId, Conflict, ConflictKind, Error, ReadView, RelPath, Selection, TxId,
+    TxState,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use xxhash_rust::xxh3::xxh3_128;
 
 use crate::blob::{BlobHash, BlobStore};
 use crate::jail::RootJail;
-use crate::manifest::EntryKind;
+use crate::lock::{LockGuard, acquire_locks};
+use crate::manifest::{EntryKind, SAMPLED_HASH_THRESHOLD_BYTES, hash_open_file};
 use crate::store::{Store, unix_timestamp_secs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,6 +354,114 @@ impl Store {
         })?;
 
         Ok(())
+    }
+
+    /// Locks all selected paths, re-hashes existing files through their held handles,
+    /// and returns any conflicts detected against the scanned manifest.
+    pub fn preflight(
+        &mut self,
+        tx: TxId,
+        selection: &Selection,
+    ) -> Result<(LockGuard, Vec<Conflict>), Error> {
+        self.transition(tx, TxState::Preflight)?;
+        let raw_tx = raw_tx_id(tx)?;
+        let root = self.tx_root(tx)?;
+        let jail = RootJail::new(&root)?;
+
+        let selected: Vec<Change> = self
+            .changes(tx)?
+            .into_iter()
+            .filter(|c| selection.contains(c.path()))
+            .collect();
+
+        let mut paths = Vec::new();
+        for change in &selected {
+            match change {
+                Change::Added { path } | Change::Modified { path } | Change::Deleted { path } => {
+                    paths.push(path.clone());
+                }
+                Change::Renamed { from, to } => {
+                    paths.push(from.clone());
+                    paths.push(to.clone());
+                }
+            }
+        }
+
+        let mut guard = acquire_locks(&jail, &paths)?;
+        let manifest_meta = self.manifest_file_meta(raw_tx)?;
+        let mut detected = Vec::new();
+
+        for change in &selected {
+            match change {
+                Change::Added { path } => {
+                    if let Some(held) = guard.find_mut(path)
+                        && held.file_mut().is_some()
+                    {
+                        detected.push(Conflict {
+                            path: path.clone(),
+                            kind: ConflictKind::AddedOnBoth,
+                        });
+                    }
+                }
+                Change::Modified { path } => {
+                    if let Some(kind) =
+                        check_held_against_manifest(&mut guard, &manifest_meta, path, false)?
+                    {
+                        detected.push(Conflict {
+                            path: path.clone(),
+                            kind,
+                        });
+                    }
+                }
+                Change::Deleted { path } => {
+                    if let Some(kind) =
+                        check_held_against_manifest(&mut guard, &manifest_meta, path, true)?
+                    {
+                        detected.push(Conflict {
+                            path: path.clone(),
+                            kind,
+                        });
+                    }
+                }
+                Change::Renamed { from, to } => {
+                    if let Some(kind) =
+                        check_held_against_manifest(&mut guard, &manifest_meta, from, true)?
+                    {
+                        detected.push(Conflict {
+                            path: from.clone(),
+                            kind,
+                        });
+                    }
+                    if manifest_meta.contains_key(to) {
+                        if let Some(kind) =
+                            check_held_against_manifest(&mut guard, &manifest_meta, to, false)?
+                        {
+                            detected.push(Conflict {
+                                path: to.clone(),
+                                kind,
+                            });
+                        }
+                    } else if let Some(held) = guard.find_mut(to)
+                        && held.file_mut().is_some()
+                    {
+                        detected.push(Conflict {
+                            path: to.clone(),
+                            kind: ConflictKind::AddedOnBoth,
+                        });
+                    }
+                }
+            }
+        }
+
+        for conflict in &detected {
+            self.record_conflict(tx, &conflict.path, conflict.kind)?;
+        }
+
+        if !detected.is_empty() {
+            self.transition(tx, TxState::Conflict)?;
+        }
+
+        Ok((guard, detected))
     }
 
     /// Returns all conflicts recorded for transaction `tx`.
@@ -704,6 +814,108 @@ impl Store {
         }
         Ok(map)
     }
+
+    fn manifest_file_meta(
+        &self,
+        raw_tx: i64,
+    ) -> Result<BTreeMap<RelPath, ManifestFileMeta>, Error> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT rel_path, entry_kind, size, xxh3_128, is_sampled
+                 FROM manifest
+                 WHERE tx_id = ?1",
+            )
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to query manifest metadata: {e}"),
+            })?;
+
+        let rows = stmt
+            .query_map([raw_tx], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to iterate manifest metadata: {e}"),
+            })?;
+
+        let mut map = BTreeMap::new();
+        for r in rows {
+            let (rel_raw, kind_raw, size_raw, hash_raw, is_sampled_raw) =
+                r.map_err(|e| Error::Engine {
+                    path: None,
+                    message: format!("failed to read manifest metadata row: {e}"),
+                })?;
+            if EntryKind::parse(&kind_raw)? != EntryKind::File {
+                continue;
+            }
+            let rel = RelPath::new(rel_raw)?;
+            let size = size_raw.and_then(|s| u64::try_from(s).ok()).unwrap_or(0);
+            let hash = hash_raw.and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok());
+            map.insert(
+                rel,
+                ManifestFileMeta {
+                    size,
+                    xxh3_128: hash,
+                    is_sampled: is_sampled_raw != 0,
+                },
+            );
+        }
+        Ok(map)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ManifestFileMeta {
+    size: u64,
+    xxh3_128: Option<[u8; 16]>,
+    is_sampled: bool,
+}
+
+fn check_held_against_manifest(
+    guard: &mut LockGuard,
+    manifest: &BTreeMap<RelPath, ManifestFileMeta>,
+    path: &RelPath,
+    shadow_deleted: bool,
+) -> Result<Option<ConflictKind>, Error> {
+    let Some(expected) = manifest.get(path) else {
+        return Ok(None);
+    };
+    let Some(held) = guard.find_mut(path) else {
+        return Ok(None);
+    };
+    let Some(file) = held.file_mut() else {
+        return if shadow_deleted {
+            Ok(None)
+        } else {
+            Ok(Some(ConflictKind::DeletedOnHostModifiedInShadow))
+        };
+    };
+
+    let (actual_size, actual_hash, actual_sampled) =
+        hash_open_file(file, path, SAMPLED_HASH_THRESHOLD_BYTES)?;
+
+    let changed = actual_size != expected.size
+        || actual_sampled != expected.is_sampled
+        || expected.xxh3_128.is_some_and(|exp| exp != actual_hash);
+
+    if changed {
+        let kind = if shadow_deleted {
+            ConflictKind::ModifiedOnHostDeletedInShadow
+        } else {
+            ConflictKind::ModifiedOnBoth
+        };
+        return Ok(Some(kind));
+    }
+
+    Ok(None)
 }
 
 pub(crate) fn raw_tx_id(tx: TxId) -> Result<i64, Error> {
@@ -926,7 +1138,9 @@ fn parse_conflict_kind(raw: &str) -> Result<ConflictKind, Error> {
 #[cfg(test)]
 mod tests {
     use crate::store::{Store, StoreConfig};
-    use dryrun_api::{Change, CheckpointId, ConflictKind, Error, ReadView, RelPath, TxState};
+    use dryrun_api::{
+        Change, CheckpointId, ConflictKind, Error, ReadView, RelPath, Selection, TxState,
+    };
     use tempfile::TempDir;
 
     fn rel(raw: &str) -> RelPath {
@@ -1123,5 +1337,47 @@ mod tests {
                 checkpoint: missing_cp
             })
         );
+    }
+
+    #[test]
+    fn preflight_rehashes_through_held_handles_and_detects_same_size_edits() {
+        let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        let target = workspace.path().join("data.txt");
+        std::fs::write(&target, b"aaaa").unwrap_or_else(|e| panic!("write target: {e}"));
+
+        let mut store = Store::open(StoreConfig::new(data_dir.path()))
+            .unwrap_or_else(|e| panic!("open store: {e}"));
+        let tx = store
+            .begin_at(workspace.path())
+            .unwrap_or_else(|e| panic!("begin: {e}"));
+
+        // Shadow writes to data.txt while real file still matches manifest.
+        store
+            .write(tx, &rel("data.txt"), b"shadow-edit")
+            .unwrap_or_else(|e| panic!("shadow write: {e}"));
+
+        // Clean preflight -> no conflicts.
+        let (guard, conflicts) = store
+            .preflight(tx, &Selection::All)
+            .unwrap_or_else(|e| panic!("clean preflight: {e}"));
+        assert!(conflicts.is_empty());
+        assert_eq!(store.transaction_state(tx), Ok(TxState::Preflight));
+        drop(guard);
+
+        // External same-size edit on host after begin_at!
+        std::fs::write(&target, b"bbbb").unwrap_or_else(|e| panic!("host edit: {e}"));
+
+        // Return to Running, then preflight again -> detects ModifiedOnBoth via re-hash.
+        store
+            .transition(tx, TxState::Running)
+            .unwrap_or_else(|e| panic!("to running: {e}"));
+        let (_guard, conflicts) = store
+            .preflight(tx, &Selection::All)
+            .unwrap_or_else(|e| panic!("conflict preflight: {e}"));
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, rel("data.txt"));
+        assert_eq!(conflicts[0].kind, ConflictKind::ModifiedOnBoth);
+        assert_eq!(store.transaction_state(tx), Ok(TxState::Conflict));
     }
 }
