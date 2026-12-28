@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use crate::binary::{
     BinaryFileInfo, BinaryKind, BinarySummary, detect_binary_kind, summarize_binary_change,
 };
-use crate::pdf::{PdfDiff, diff_pdf_bytes};
-use crate::text::{TextDiff, diff_text_bytes, is_text_bytes};
-use crate::xlsx::{XlsxDiff, diff_xlsx_bytes};
+use crate::limits::DiffLimits;
+use crate::pdf::{PdfDiff, diff_pdf_bytes_with_limits};
+use crate::text::{TextDiff, diff_text_bytes_with_limits, is_text_bytes};
+use crate::xlsx::{XlsxDiff, diff_xlsx_bytes_with_limits};
 
 /// High-level classification of a file's content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +119,15 @@ impl TreeDiff {
 
 /// Computes a structured diff between `old` and `new`, detecting renames by identical bytes.
 pub fn diff_trees(old: &BTreeMap<PathBuf, &[u8]>, new: &BTreeMap<PathBuf, &[u8]>) -> TreeDiff {
+    diff_trees_with_limits(old, new, &DiffLimits::default())
+}
+
+/// Computes a structured diff between `old` and `new` with explicit [`DiffLimits`].
+pub fn diff_trees_with_limits(
+    old: &BTreeMap<PathBuf, &[u8]>,
+    new: &BTreeMap<PathBuf, &[u8]>,
+    limits: &DiffLimits,
+) -> TreeDiff {
     let mut changes = Vec::new();
     let mut removed: Vec<(&PathBuf, &[u8])> = Vec::new();
     let mut added: Vec<(&PathBuf, &[u8])> = Vec::new();
@@ -129,12 +139,18 @@ pub fn diff_trees(old: &BTreeMap<PathBuf, &[u8]>, new: &BTreeMap<PathBuf, &[u8]>
                     let change = if detect_binary_kind(old_bytes) == BinaryKind::Xlsx
                         && detect_binary_kind(new_bytes) == BinaryKind::Xlsx
                     {
-                        FileContentChange::Xlsx(diff_xlsx_bytes(old_bytes, new_bytes))
+                        FileContentChange::Xlsx(diff_xlsx_bytes_with_limits(
+                            old_bytes, new_bytes, limits,
+                        ))
                     } else if detect_binary_kind(old_bytes) == BinaryKind::Pdf
                         && detect_binary_kind(new_bytes) == BinaryKind::Pdf
                     {
-                        FileContentChange::Pdf(diff_pdf_bytes(old_bytes, new_bytes))
-                    } else if let Some(text_diff) = diff_text_bytes(old_bytes, new_bytes) {
+                        FileContentChange::Pdf(diff_pdf_bytes_with_limits(
+                            old_bytes, new_bytes, limits,
+                        ))
+                    } else if let Some(text_diff) =
+                        diff_text_bytes_with_limits(old_bytes, new_bytes, 3, limits)
+                    {
                         FileContentChange::Text(text_diff)
                     } else {
                         let summary = summarize_binary_change(old_bytes, new_bytes).unwrap_or(

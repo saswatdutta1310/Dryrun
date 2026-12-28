@@ -1,6 +1,7 @@
 //! Line-level diffing for UTF-8 text byte slices.
 
 use crate::binary::{BinaryKind, detect_binary_kind};
+use crate::limits::DiffLimits;
 
 /// Classification of a single line within a [`TextHunk`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,12 +51,14 @@ pub struct TextDiff {
     pub added_lines: usize,
     /// Total number of removed lines across all hunks.
     pub removed_lines: usize,
+    /// `true` when the input exceeded [`DiffLimits`] and line-level LCS was skipped.
+    pub truncated: bool,
 }
 
 impl TextDiff {
-    /// Returns `true` when there are no added or removed lines.
+    /// Returns `true` when there are no added, removed, or truncated changes.
     pub fn is_empty(&self) -> bool {
-        self.hunks.is_empty()
+        self.hunks.is_empty() && !self.truncated
     }
 }
 
@@ -81,8 +84,38 @@ pub fn diff_text_bytes_with_context(
     new: &[u8],
     context_lines: usize,
 ) -> Option<TextDiff> {
+    diff_text_bytes_with_limits(old, new, context_lines, &DiffLimits::default())
+}
+
+/// Computes a structured line diff between `old` and `new`, bounded by `limits`.
+///
+/// Returns `None` if either `old` or `new` is not valid text according to [`is_text_bytes`].
+pub fn diff_text_bytes_with_limits(
+    old: &[u8],
+    new: &[u8],
+    context_lines: usize,
+    limits: &DiffLimits,
+) -> Option<TextDiff> {
     if !is_text_bytes(old) || !is_text_bytes(new) {
         return None;
+    }
+
+    if old == new {
+        return Some(TextDiff {
+            hunks: Vec::new(),
+            added_lines: 0,
+            removed_lines: 0,
+            truncated: false,
+        });
+    }
+
+    if old.len() > limits.max_file_bytes || new.len() > limits.max_file_bytes {
+        return Some(TextDiff {
+            hunks: Vec::new(),
+            added_lines: 0,
+            removed_lines: 0,
+            truncated: true,
+        });
     }
 
     let old_str = std::str::from_utf8(old).ok()?;
@@ -90,7 +123,55 @@ pub fn diff_text_bytes_with_context(
 
     let old_lines = split_lines(old_str);
     let new_lines = split_lines(new_str);
-    let ops = compute_lcs_ops(&old_lines, &new_lines);
+
+    let prefix_len = old_lines
+        .iter()
+        .zip(new_lines.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let suffix_len = old_lines[prefix_len..]
+        .iter()
+        .rev()
+        .zip(new_lines[prefix_len..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let old_mid = &old_lines[prefix_len..old_lines.len() - suffix_len];
+    let new_mid = &new_lines[prefix_len..new_lines.len() - suffix_len];
+
+    if old_mid.len() > limits.max_text_lines || new_mid.len() > limits.max_text_lines {
+        return Some(TextDiff {
+            hunks: Vec::new(),
+            added_lines: new_mid.len(),
+            removed_lines: old_mid.len(),
+            truncated: true,
+        });
+    }
+
+    let mut ops = Vec::with_capacity(old_lines.len() + new_lines.len());
+    for (idx, line) in old_lines[..prefix_len].iter().enumerate() {
+        ops.push(DiffLine {
+            kind: LineChangeKind::Context,
+            old_line: Some(idx + 1),
+            new_line: Some(idx + 1),
+            content: (*line).to_owned(),
+        });
+    }
+
+    let mid_ops = compute_lcs_ops(old_mid, new_mid, prefix_len);
+    ops.extend(mid_ops);
+
+    let old_suffix_start = old_lines.len() - suffix_len;
+    let new_suffix_start = new_lines.len() - suffix_len;
+    for (offset, line) in old_lines[old_suffix_start..].iter().enumerate() {
+        ops.push(DiffLine {
+            kind: LineChangeKind::Context,
+            old_line: Some(old_suffix_start + offset + 1),
+            new_line: Some(new_suffix_start + offset + 1),
+            content: (*line).to_owned(),
+        });
+    }
 
     let mut added_lines = 0usize;
     let mut removed_lines = 0usize;
@@ -107,6 +188,7 @@ pub fn diff_text_bytes_with_context(
         hunks,
         added_lines,
         removed_lines,
+        truncated: false,
     })
 }
 
@@ -117,12 +199,12 @@ fn split_lines(text: &str) -> Vec<&str> {
     text.lines().collect()
 }
 
-fn compute_lcs_ops(old: &[&str], new: &[&str]) -> Vec<DiffLine> {
+fn compute_lcs_ops(old: &[&str], new: &[&str], line_offset: usize) -> Vec<DiffLine> {
     let n = old.len();
     let m = new.len();
 
     // DP table of LCS lengths from the suffix `(i, j)`.
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
             dp[i][j] = if old[i] == new[j] {
@@ -141,8 +223,8 @@ fn compute_lcs_ops(old: &[&str], new: &[&str]) -> Vec<DiffLine> {
         if old[i] == new[j] {
             ops.push(DiffLine {
                 kind: LineChangeKind::Context,
-                old_line: Some(i + 1),
-                new_line: Some(j + 1),
+                old_line: Some(line_offset + i + 1),
+                new_line: Some(line_offset + j + 1),
                 content: old[i].to_owned(),
             });
             i += 1;
@@ -150,7 +232,7 @@ fn compute_lcs_ops(old: &[&str], new: &[&str]) -> Vec<DiffLine> {
         } else if dp[i + 1][j] >= dp[i][j + 1] {
             ops.push(DiffLine {
                 kind: LineChangeKind::Removed,
-                old_line: Some(i + 1),
+                old_line: Some(line_offset + i + 1),
                 new_line: None,
                 content: old[i].to_owned(),
             });
@@ -159,7 +241,7 @@ fn compute_lcs_ops(old: &[&str], new: &[&str]) -> Vec<DiffLine> {
             ops.push(DiffLine {
                 kind: LineChangeKind::Added,
                 old_line: None,
-                new_line: Some(j + 1),
+                new_line: Some(line_offset + j + 1),
                 content: new[j].to_owned(),
             });
             j += 1;
@@ -169,7 +251,7 @@ fn compute_lcs_ops(old: &[&str], new: &[&str]) -> Vec<DiffLine> {
     while i < n {
         ops.push(DiffLine {
             kind: LineChangeKind::Removed,
-            old_line: Some(i + 1),
+            old_line: Some(line_offset + i + 1),
             new_line: None,
             content: old[i].to_owned(),
         });
@@ -180,7 +262,7 @@ fn compute_lcs_ops(old: &[&str], new: &[&str]) -> Vec<DiffLine> {
         ops.push(DiffLine {
             kind: LineChangeKind::Added,
             old_line: None,
-            new_line: Some(j + 1),
+            new_line: Some(line_offset + j + 1),
             content: new[j].to_owned(),
         });
         j += 1;
@@ -328,5 +410,30 @@ mod tests {
         assert!(!is_text_bytes(&[0xFF, 0xFE, 0x00]));
         assert!(diff_text_bytes(b"hello", b"hello\x00").is_none());
         assert!(diff_text_bytes(&[0xFF], b"hello").is_none());
+    }
+
+    #[test]
+    fn bounds_large_text_without_oom() {
+        let old = "a\nb\nc\nd\ne\nf\n".as_bytes();
+        let new = "a\nx\ny\nz\nw\nf\n".as_bytes();
+        let tight_lines = DiffLimits {
+            max_text_lines: 2,
+            ..DiffLimits::default()
+        };
+        let Some(diff) = diff_text_bytes_with_limits(old, new, 1, &tight_lines) else {
+            panic!("expected bounded text diff");
+        };
+        assert!(diff.truncated);
+        assert!(!diff.is_empty());
+
+        let tight_bytes = DiffLimits {
+            max_file_bytes: 4,
+            ..DiffLimits::default()
+        };
+        let Some(byte_diff) = diff_text_bytes_with_limits(old, new, 1, &tight_bytes) else {
+            panic!("expected bounded text diff");
+        };
+        assert!(byte_diff.truncated);
+        assert!(!byte_diff.is_empty());
     }
 }

@@ -5,6 +5,8 @@ use std::io::Cursor;
 
 use calamine::{Data, Reader, Xlsx, open_workbook_from_rs};
 
+use crate::limits::DiffLimits;
+
 /// Normalized cell value extracted from a spreadsheet.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CellValue {
@@ -101,6 +103,13 @@ type WorkbookData = BTreeMap<String, SheetCells>;
 ///
 /// Never reports "no changes" when `old != new`.
 pub fn diff_xlsx_bytes(old: &[u8], new: &[u8]) -> XlsxDiff {
+    diff_xlsx_bytes_with_limits(old, new, &DiffLimits::default())
+}
+
+/// Compares two `.xlsx` byte slices with explicit [`DiffLimits`].
+///
+/// Never reports "no changes" when `old != new`.
+pub fn diff_xlsx_bytes_with_limits(old: &[u8], new: &[u8], limits: &DiffLimits) -> XlsxDiff {
     if old == new {
         return XlsxDiff {
             sheets: Vec::new(),
@@ -109,7 +118,18 @@ pub fn diff_xlsx_bytes(old: &[u8], new: &[u8]) -> XlsxDiff {
         };
     }
 
-    let old_wb = match read_workbook(old) {
+    if old.len() > limits.max_file_bytes || new.len() > limits.max_file_bytes {
+        return XlsxDiff {
+            sheets: Vec::new(),
+            bytes_differ_without_parsed_diff: true,
+            error: Some(format!(
+                "xlsx exceeds max_file_bytes limit ({} bytes)",
+                limits.max_file_bytes
+            )),
+        };
+    }
+
+    let old_wb = match read_workbook(old, limits) {
         Ok(wb) => wb,
         Err(err) => {
             return XlsxDiff {
@@ -120,7 +140,7 @@ pub fn diff_xlsx_bytes(old: &[u8], new: &[u8]) -> XlsxDiff {
         }
     };
 
-    let new_wb = match read_workbook(new) {
+    let new_wb = match read_workbook(new, limits) {
         Ok(wb) => wb,
         Err(err) => {
             return XlsxDiff {
@@ -194,11 +214,20 @@ pub fn diff_xlsx_bytes(old: &[u8], new: &[u8]) -> XlsxDiff {
     }
 }
 
-fn read_workbook(bytes: &[u8]) -> Result<WorkbookData, String> {
+fn read_workbook(bytes: &[u8], limits: &DiffLimits) -> Result<WorkbookData, String> {
     let mut wb: Xlsx<Cursor<&[u8]>> = open_workbook_from_rs(Cursor::new(bytes))
         .map_err(|e: calamine::XlsxError| e.to_string())?;
     let sheet_names = wb.sheet_names();
+    if sheet_names.len() > limits.max_xlsx_sheets {
+        return Err(format!(
+            "worksheet count {} exceeds limit {}",
+            sheet_names.len(),
+            limits.max_xlsx_sheets
+        ));
+    }
+
     let mut out = WorkbookData::new();
+    let mut total_cells = 0usize;
 
     for name in sheet_names {
         let mut cells = SheetCells::new();
@@ -208,6 +237,13 @@ fn read_workbook(bytes: &[u8]) -> Result<WorkbookData, String> {
                 for (c_off, cell) in row.iter().enumerate() {
                     let val = CellValue::from_calamine(cell);
                     if val != CellValue::Empty {
+                        total_cells += 1;
+                        if total_cells > limits.max_xlsx_cells {
+                            return Err(format!(
+                                "cell count exceeds limit {}",
+                                limits.max_xlsx_cells
+                            ));
+                        }
                         let coord = (start_row + r_off as u32, start_col + c_off as u32);
                         cells.insert(
                             coord,
@@ -229,6 +265,15 @@ fn read_workbook(bytes: &[u8]) -> Result<WorkbookData, String> {
                     if !formula.is_empty() {
                         let coord = (start_row + r_off as u32, start_col + c_off as u32);
                         let normalized = formula.strip_prefix('=').unwrap_or(formula).to_owned();
+                        if !cells.contains_key(&coord) {
+                            total_cells += 1;
+                            if total_cells > limits.max_xlsx_cells {
+                                return Err(format!(
+                                    "cell count exceeds limit {}",
+                                    limits.max_xlsx_cells
+                                ));
+                            }
+                        }
                         cells
                             .entry(coord)
                             .and_modify(|snap| snap.formula = Some(normalized.clone()))
@@ -466,5 +511,27 @@ mod tests {
         assert!(diff.has_changes());
         assert!(diff.bytes_differ_without_parsed_diff);
         assert!(diff.sheets.is_empty());
+    }
+
+    #[test]
+    fn bounds_oversized_and_malformed_xlsx() {
+        let sheet = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>\
+            <row r=\"1\"><c r=\"A1\" t=\"n\"><v>1</v></c><c r=\"B1\" t=\"n\"><v>2</v></c></row>\
+            </sheetData></worksheet>";
+        let a = build_test_xlsx(&[("Sheet1", sheet)], Some("a"));
+        let b = build_test_xlsx(&[("Sheet1", sheet)], Some("b"));
+
+        let tight = DiffLimits {
+            max_xlsx_cells: 1,
+            ..DiffLimits::default()
+        };
+        let cell_limited = diff_xlsx_bytes_with_limits(&a, &b, &tight);
+        assert!(cell_limited.has_changes());
+        assert!(cell_limited.error.is_some());
+
+        let malformed = diff_xlsx_bytes(b"PK\x03\x04corrupt-zip", b"PK\x03\x04corrupt-zip-2");
+        assert!(malformed.has_changes());
+        assert!(malformed.bytes_differ_without_parsed_diff);
+        assert!(malformed.error.is_some());
     }
 }

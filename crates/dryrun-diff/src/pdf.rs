@@ -2,7 +2,8 @@
 
 use lopdf::Document;
 
-use crate::text::{TextDiff, diff_text_bytes};
+use crate::limits::DiffLimits;
+use crate::text::{TextDiff, diff_text_bytes_with_limits};
 
 /// Outcome of best-effort text extraction on a PDF document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +55,14 @@ impl PdfDiff {
 /// Clearly reports when text cannot be extracted and never reports "no changes"
 /// when `old != new`.
 pub fn diff_pdf_bytes(old: &[u8], new: &[u8]) -> PdfDiff {
+    diff_pdf_bytes_with_limits(old, new, &DiffLimits::default())
+}
+
+/// Compares two PDF byte slices by page count and best-effort extracted text,
+/// bounded by `limits`.
+pub fn diff_pdf_bytes_with_limits(old: &[u8], new: &[u8], limits: &DiffLimits) -> PdfDiff {
     if old == new {
-        let (summary, _) = inspect_pdf(old);
+        let (summary, _) = inspect_pdf(old, limits);
         return PdfDiff {
             old: summary.clone(),
             new: summary,
@@ -64,11 +71,11 @@ pub fn diff_pdf_bytes(old: &[u8], new: &[u8]) -> PdfDiff {
         };
     }
 
-    let (old_summary, old_text) = inspect_pdf(old);
-    let (new_summary, new_text) = inspect_pdf(new);
+    let (old_summary, old_text) = inspect_pdf(old, limits);
+    let (new_summary, new_text) = inspect_pdf(new, limits);
 
     let text_diff = match (old_text.as_deref(), new_text.as_deref()) {
-        (Some(o), Some(n)) => diff_text_bytes(o.as_bytes(), n.as_bytes()),
+        (Some(o), Some(n)) => diff_text_bytes_with_limits(o.as_bytes(), n.as_bytes(), 3, limits),
         _ => None,
     };
 
@@ -83,7 +90,22 @@ pub fn diff_pdf_bytes(old: &[u8], new: &[u8]) -> PdfDiff {
     }
 }
 
-fn inspect_pdf(bytes: &[u8]) -> (PdfSummary, Option<String>) {
+fn inspect_pdf(bytes: &[u8], limits: &DiffLimits) -> (PdfSummary, Option<String>) {
+    if bytes.len() > limits.max_file_bytes {
+        return (
+            PdfSummary {
+                page_count: None,
+                text_status: PdfTextStatus::Failed {
+                    reason: format!(
+                        "PDF exceeds max_file_bytes limit ({} bytes)",
+                        limits.max_file_bytes
+                    ),
+                },
+            },
+            None,
+        );
+    }
+
     let doc = match Document::load_mem(bytes) {
         Ok(doc) => doc,
         Err(err) => {
@@ -99,8 +121,39 @@ fn inspect_pdf(bytes: &[u8]) -> (PdfSummary, Option<String>) {
         }
     };
 
+    if doc.objects.len() > limits.max_pdf_objects {
+        return (
+            PdfSummary {
+                page_count: None,
+                text_status: PdfTextStatus::EmptyOrUnextractable {
+                    reason: format!(
+                        "skipped text extraction: object count {} exceeds limit {}",
+                        doc.objects.len(),
+                        limits.max_pdf_objects
+                    ),
+                },
+            },
+            None,
+        );
+    }
+
     let pages = doc.get_pages();
     let page_count = pages.len();
+    if page_count > limits.max_pdf_pages {
+        return (
+            PdfSummary {
+                page_count: Some(page_count),
+                text_status: PdfTextStatus::EmptyOrUnextractable {
+                    reason: format!(
+                        "skipped text extraction: page count {page_count} exceeds limit {}",
+                        limits.max_pdf_pages
+                    ),
+                },
+            },
+            None,
+        );
+    }
+
     let page_numbers: Vec<u32> = pages.keys().copied().collect();
 
     if page_numbers.is_empty() {
@@ -274,5 +327,31 @@ mod tests {
         let diff = diff_pdf_bytes(&old, &new);
         assert!(diff.has_changes());
         assert!(diff.bytes_differ_without_extracted_diff);
+    }
+
+    #[test]
+    fn bounds_oversized_and_malformed_pdf() {
+        let old = build_pdf(&["Page 1", "Page 2", "Page 3"], None);
+        let new = build_pdf(&["Page 1", "Page 2", "Page 3 Updated"], None);
+
+        let tight_pages = DiffLimits {
+            max_pdf_pages: 2,
+            ..DiffLimits::default()
+        };
+        let bounded = diff_pdf_bytes_with_limits(&old, &new, &tight_pages);
+        assert!(bounded.has_changes());
+        assert_eq!(bounded.old.page_count, Some(3));
+        assert!(matches!(
+            bounded.old.text_status,
+            PdfTextStatus::EmptyOrUnextractable { .. }
+        ));
+
+        let malformed = diff_pdf_bytes(b"%PDF-1.4\nbad-1", b"%PDF-1.4\nbad-2");
+        assert!(malformed.has_changes());
+        assert!(malformed.bytes_differ_without_extracted_diff);
+        assert!(matches!(
+            malformed.old.text_status,
+            PdfTextStatus::Failed { .. }
+        ));
     }
 }
