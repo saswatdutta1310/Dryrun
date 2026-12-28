@@ -296,13 +296,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dryrun"
-version = "0.1.0"
-dependencies = [
- "dryrun-core",
-]
-
-[[package]]
 name = "dryrun-api"
 version = "0.1.0"
 
