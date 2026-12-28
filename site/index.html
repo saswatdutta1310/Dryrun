@@ -91,6 +91,40 @@
           </p>
         </div>
       </section>
+
+      <section class="section" id="demo">
+        <div class="container">
+          <div class="section__head">
+            <p class="section__kicker">Workflow</p>
+            <h2 class="section__title">Task, preview, approve, undo.</h2>
+            <p class="section__desc">
+              Every run stays inside a shadow workspace until you inspect the review card and
+              choose which files to apply.
+            </p>
+          </div>
+
+          <div class="demo-shell" id="demo-widget">
+            <div class="demo-toolbar">
+              <div class="demo-tabs" id="demo-tabs" role="tablist" aria-label="Workflow stages"></div>
+              <div class="demo-toolbar__right">
+                <span class="demo-badge" id="demo-badge">RUNNING · tx-1</span>
+                <button
+                  type="button"
+                  class="demo-play-btn"
+                  id="demo-play-toggle"
+                  aria-pressed="false"
+                >
+                  Pause
+                </button>
+              </div>
+            </div>
+            <div class="demo-body">
+              <p class="demo-caption" id="demo-caption"></p>
+              <div id="demo-stage"></div>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
 
     <script type="module" src="./src/site.js"></script>

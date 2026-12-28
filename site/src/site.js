@@ -1,3 +1,5 @@
+import { initDemo } from "./demo.js";
+
 const INSTALL_COMMANDS = {
   unix: "curl -fsSL https://raw.githubusercontent.com/saswatdutta1310/Dryrun/main/install.sh | sh",
   windows: "irm https://raw.githubusercontent.com/saswatdutta1310/Dryrun/main/install.ps1 | iex",
@@ -79,3 +81,4 @@ function initInstallBox() {
 
 initTheme();
 initInstallBox();
+initDemo();
