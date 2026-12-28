@@ -2,6 +2,8 @@ use dryrun_api::{Error as ApiError, ReadView, RelPath, ShadowEngine, TxId};
 use dryrun_llm::{ToolCall, ToolDefinition};
 use serde::Deserialize;
 
+use crate::security::wrap_untrusted_file;
+
 /// Returns the strictly shadow-only tool definitions exposed to the agent.
 ///
 /// No shell, network, or commit/undo tools are ever registered.
@@ -147,8 +149,9 @@ fn dispatch_tool(
                 Some(other) => return Err(format!("invalid read view `{other}`")),
             };
             let bytes = engine.read(tx, &rel, view).map_err(format_api_err)?;
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            Ok(serde_json::json!({ "path": rel.as_str(), "content": text }).to_string())
+            let text = String::from_utf8_lossy(&bytes);
+            let wrapped = wrap_untrusted_file(&rel, &text);
+            Ok(serde_json::json!({ "path": rel.as_str(), "content": wrapped }).to_string())
         }
         "shadow_write" => {
             let args: WriteArgs =

@@ -8,6 +8,7 @@ use dryrun_llm::{
 };
 use thiserror::Error;
 
+use crate::security::redact_secrets;
 use crate::tools::{execute_shadow_tool, shadow_tool_definitions};
 
 const DEFAULT_SYSTEM_PROMPT: &str = "\
@@ -162,6 +163,10 @@ pub async fn run_task_with_cancel(
 
         if resp.tool_calls.is_empty() {
             final_text = resp.text;
+            let detail = redact_secrets(&final_text);
+            engine
+                .store_mut()
+                .record_event(tx, "agent_response", Some(&detail))?;
             break;
         }
 
@@ -174,6 +179,13 @@ pub async fn run_task_with_cancel(
 
         for call in &resp.tool_calls {
             let output = execute_shadow_tool(engine, tx, call);
+            let detail = redact_secrets(&format!(
+                "tool={} args={} output={}",
+                call.name, call.arguments_json, output
+            ));
+            engine
+                .store_mut()
+                .record_event(tx, "agent_tool_call", Some(&detail))?;
             messages.push(Message::tool_result(call.id.clone(), output));
         }
 
@@ -327,6 +339,54 @@ mod tests {
                 .unwrap_or_else(|e| panic!("read real: {e}")),
             b"before"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn redacts_secrets_before_storing_agent_events() {
+        let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        std::fs::write(
+            workspace.path().join("cfg.txt"),
+            b"API_KEY=sk-secretvalue123456",
+        )
+        .unwrap_or_else(|e| panic!("write cfg: {e}"));
+
+        let mut engine = WorkspaceEngine::open(StoreConfig::new(data_dir.path()), workspace.path())
+            .unwrap_or_else(|e| panic!("open: {e}"));
+
+        let provider = ScriptedProvider::new(vec![
+            vec![StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("c1".to_owned()),
+                name: Some("shadow_read".to_owned()),
+                arguments_delta: r#"{"path":"cfg.txt"}"#.to_owned(),
+            }],
+            vec![StreamEvent::TextDelta(
+                "Found token sk-secretvalue123456 in cfg.txt".to_owned(),
+            )],
+        ]);
+
+        let outcome = run_task(
+            &mut engine,
+            &provider,
+            &AgentConfig::new("m"),
+            "inspect cfg.txt",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("run_task: {e}"));
+
+        let events = engine
+            .store()
+            .events(outcome.tx)
+            .unwrap_or_else(|e| panic!("events: {e}"));
+        for ev in &events {
+            if let Some(detail) = &ev.detail {
+                assert!(
+                    !detail.contains("sk-secretvalue123456"),
+                    "event detail leaked secret: {detail}"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
