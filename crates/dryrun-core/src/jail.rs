@@ -225,7 +225,9 @@ fn normalize_lexical(base: &Path, target: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::RootJail;
-    use dryrun_api::{Error, PathErrorReason, RelPath};
+    #[cfg(unix)]
+    use dryrun_api::RelPath;
+    use dryrun_api::{Error, PathErrorReason};
     use tempfile::TempDir;
 
     #[test]
