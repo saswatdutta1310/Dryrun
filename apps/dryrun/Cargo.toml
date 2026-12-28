@@ -1,0 +1,13 @@
+[package]
+name = "dryrun"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dryrun-core = { path = "../../crates/dryrun-core" }
+
+[lints]
+workspace = true
