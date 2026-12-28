@@ -125,7 +125,162 @@
           </div>
         </div>
       </section>
+
+      <section class="section" id="interfaces">
+        <div class="container">
+          <div class="section__head">
+            <p class="section__kicker">Interfaces</p>
+            <h2 class="section__title">Terminal, Web, and MCP.</h2>
+            <p class="section__desc">
+              Every interface shares the same shadow transaction engine and review card contract.
+            </p>
+          </div>
+
+          <div class="cards-grid">
+            <article class="product-card">
+              <div>
+                <p class="product-card__kicker">01 · Terminal</p>
+                <h3 class="product-card__title">Terminal TUI &amp; CLI</h3>
+                <p class="product-card__desc">
+                  Run <code>dryrun</code> with no arguments for an interactive terminal view to type
+                  tasks, watch progress, toggle files with Space, commit with c, or rewind with r.
+                </p>
+              </div>
+              <pre class="product-card__cmd"><code>dryrun
+dryrun run "reconcile Q1_Expenses.xlsx"</code></pre>
+            </article>
+
+            <article class="product-card">
+              <div>
+                <p class="product-card__kicker">02 · Web</p>
+                <h3 class="product-card__title">Local Web Review</h3>
+                <p class="product-card__desc">
+                  Launch an embedded, localhost-only web interface bound to 127.0.0.1 with a
+                  per-session token, Host/Origin checks, and strict Content Security Policy.
+                </p>
+              </div>
+              <pre class="product-card__cmd"><code>dryrun web</code></pre>
+            </article>
+
+            <article class="product-card">
+              <div>
+                <p class="product-card__kicker">03 · MCP</p>
+                <h3 class="product-card__title">MCP Server</h3>
+                <p class="product-card__desc">
+                  Connect AI clients over stdio to shadow_begin, shadow_read, shadow_write,
+                  shadow_delete, shadow_rename, shadow_preview, and shadow_undo.
+                </p>
+              </div>
+              <pre class="product-card__cmd"><code>dryrun-mcp --root /path/to/folder</code></pre>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="get-started">
+        <div class="container">
+          <div class="section__head">
+            <p class="section__kicker">Get Started</p>
+            <h2 class="section__title">Up and running in three steps.</h2>
+            <p class="section__desc">
+              Configure your OpenAI-compatible provider key or local endpoint, then preview any
+              folder safely.
+            </p>
+          </div>
+
+          <div class="steps-grid">
+            <div class="step-card">
+              <span class="step-card__num">01</span>
+              <h3 class="step-card__title">Install Dryrun</h3>
+              <p class="step-card__desc">
+                Download the verified release archive for macOS, Linux, or Windows into your user
+                directory without admin rights.
+              </p>
+              <pre class="product-card__cmd"><code>curl -fsSL https://raw.githubusercontent.com/saswatdutta1310/Dryrun/main/install.sh | sh</code></pre>
+            </div>
+
+            <div class="step-card">
+              <span class="step-card__num">02</span>
+              <h3 class="step-card__title">Run a task to preview</h3>
+              <p class="step-card__desc">
+                Open the TUI or run a one-shot task. Edits execute in an isolated shadow copy and
+                always stop at preview.
+              </p>
+              <pre class="product-card__cmd"><code>export OPENAI_API_KEY="..."
+dryrun run "organize receipts"</code></pre>
+            </div>
+
+            <div class="step-card">
+              <span class="step-card__num">03</span>
+              <h3 class="step-card__title">Commit or undo</h3>
+              <p class="step-card__desc">
+                Inspect diffs and risk flags, approve selected files, or generate an inverse undo
+                transaction if you change your mind.
+              </p>
+              <pre class="product-card__cmd"><code>dryrun commit --tx tx-1
+dryrun undo tx-1</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="features">
+        <div class="container">
+          <div class="section__head">
+            <p class="section__kicker">Capabilities &amp; Guardrails</p>
+            <h2 class="section__title">Built for reviewable file changes.</h2>
+          </div>
+
+          <div class="details-grid">
+            <div class="detail-panel">
+              <h3 class="detail-panel__title">What works today</h3>
+              <ul class="detail-list">
+                <li>Line-by-line text diffs, spreadsheet cell and formula diffs (.xlsx), PDF page/text diffs, and binary size deltas.</li>
+                <li>Partial commits with <code>--only</code>, <code>--exclude</code>, or Space-bar selection in the TUI and Web UI.</li>
+                <li>External edit conflict detection with <code>--keep-mine</code>, <code>--keep-agent</code>, and <code>--keep-both</code> resolution.</li>
+                <li>Checkpoints, rollback, and inverse undo transactions staged in preview before touching disk.</li>
+                <li>Scriptable CLI with <code>--json</code> and <code>--no-color</code> modes.</li>
+              </ul>
+            </div>
+
+            <div class="detail-panel">
+              <h3 class="detail-panel__title">Safety limits</h3>
+              <ul class="detail-list">
+                <li>Workspace root jail blocks path traversal, absolute paths, and symlink escapes outside your folder.</li>
+                <li>Shadow agent has file tools only—no shell execution, no network tools, and no auto-commit capability.</li>
+                <li>Automatic risk flags for many deletions, large rewrites, replaced spreadsheet formulas, and likely secrets (redacted in output).</li>
+                <li>Agent step and token caps stop runaway loops in preview rather than discarding work.</li>
+                <li>Local web server binds <code>127.0.0.1</code> only, checks <code>Host</code> and <code>Origin</code>, and enforces a strict CSP.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="oss-banner">
+            <div>
+              <h3 class="oss-banner__title">Open source under MIT OR Apache-2.0</h3>
+              <p class="oss-banner__desc">
+                Written in Rust with zero telemetry and no external trackers. Inspect the source or
+                file issues on GitHub.
+              </p>
+            </div>
+            <a class="oss-link" href="https://github.com/saswatdutta1310/Dryrun">
+              View on GitHub
+            </a>
+          </div>
+        </div>
+      </section>
     </main>
+
+    <footer class="site-footer">
+      <div class="container site-footer__inner">
+        <span>Dryrun · MIT OR Apache-2.0</span>
+        <div class="site-footer__links">
+          <a href="#get-started">Docs</a>
+          <a href="https://github.com/saswatdutta1310/Dryrun/releases">Changelog</a>
+          <a href="https://github.com/saswatdutta1310/Dryrun">GitHub</a>
+        </div>
+      </div>
+    </footer>
 
     <script type="module" src="./src/site.js"></script>
   </body>
