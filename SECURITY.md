@@ -26,5 +26,6 @@ Dryrun is designed around the following tested boundaries:
 
 ## Known design limits
 
-- **POSIX locks are advisory:** On macOS and Linux, `flock` does not prevent non-cooperating processes from modifying files. On POSIX, tests cover `flock` contention, Office/LibreOffice lock-file checks, and preflight re-hashing through held file handles; on Windows, external lock contention is not covered by automated tests.
+- **Advisory POSIX locks and Windows move gap:** On macOS and Linux, `flock` does not prevent non-cooperating processes from modifying files. On POSIX, tests cover `flock` contention, Office/LibreOffice lock-file checks, and preflight re-hashing through held file handles. On Windows, external lock contention is not covered by automated tests, and the file lock is released just before the file is moved, so another program could change it in that moment.
 - **Crash-recoverable, not instantaneous commits:** Multi-file commits are protected by a write-ahead journal (`.dryrun_undo/tx-<id>/tx_journal.json`) and recover on reopen rather than being a single atomic OS syscall.
+- **Local staging and undo folders:** Dryrun leaves `.dryrun_stage` and `.dryrun_undo` folders inside the working folder, and undo copies can contain private data. Add both `.dryrun_stage/` and `.dryrun_undo/` to `.gitignore` so they are not accidentally committed.
