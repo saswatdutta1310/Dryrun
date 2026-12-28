@@ -3,6 +3,7 @@
 mod binary;
 mod limits;
 mod pdf;
+mod summary;
 mod text;
 mod tree;
 mod xlsx;
@@ -13,6 +14,7 @@ pub use binary::{
 };
 pub use limits::DiffLimits;
 pub use pdf::{PdfDiff, PdfSummary, PdfTextStatus, diff_pdf_bytes, diff_pdf_bytes_with_limits};
+pub use summary::{DiffSummary, FileSummaryLine, summarize_tree_diff};
 pub use text::{
     DiffLine, LineChangeKind, TextDiff, TextHunk, diff_text_bytes, diff_text_bytes_with_context,
     diff_text_bytes_with_limits, is_text_bytes,
