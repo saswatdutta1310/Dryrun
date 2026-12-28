@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 use crate::tui::app::{App, Screen};
 
+#[cfg(feature = "agent")]
 const SPINNER_FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
 
 /// Renders the current [`App`] state into `frame`.
@@ -24,7 +25,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_header(frame, chunks[0], app);
 
     match app.screen {
+        #[cfg(feature = "agent")]
         Screen::TaskInput => draw_task_input(frame, chunks[1], app),
+        #[cfg(feature = "agent")]
         Screen::Progress => draw_progress(frame, chunks[1], app),
         Screen::Review => draw_review(frame, chunks[1], app),
     }
@@ -38,7 +41,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let screen_name = match app.screen {
+        #[cfg(feature = "agent")]
         Screen::TaskInput => "TASK",
+        #[cfg(feature = "agent")]
         Screen::Progress => "RUNNING",
         Screen::Review => "REVIEW",
     };
@@ -65,6 +70,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(header, area);
 }
 
+#[cfg(feature = "agent")]
 fn draw_task_input(frame: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -125,6 +131,7 @@ fn draw_task_input(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(history, chunks[2]);
 }
 
+#[cfg(feature = "agent")]
 fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
     let Some(progress) = &app.progress else {
         return;
@@ -176,6 +183,7 @@ fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
 
 fn draw_review(frame: &mut Frame, area: Rect, app: &App) {
     let Some(review) = &app.review else {
+        draw_review_empty(frame, area, app);
         return;
     };
 
@@ -311,11 +319,75 @@ fn draw_review(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(diff_pane, panes[1]);
 }
 
+fn draw_review_empty(frame: &mut Frame, area: Rect, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(5),
+            Constraint::Length(3),
+            Constraint::Min(4),
+        ])
+        .split(area);
+
+    let guide = Paragraph::new(vec![
+        Line::from("No staged transaction is currently open for review."),
+        Line::from(
+            "Connect your own agent via dryrun-mcp (or run dryrun begin/write), then press 'g' to refresh.",
+        ),
+        Line::from("Note: Only edits made through Dryrun tools are protected."),
+    ])
+    .wrap(Wrap { trim: true })
+    .block(
+        Block::default()
+            .title(" Waiting for Staged Changes ")
+            .borders(Borders::ALL),
+    );
+    frame.render_widget(guide, chunks[0]);
+
+    let status_text = app
+        .status_message
+        .as_deref()
+        .unwrap_or("Real files stay untouched until you review and commit a staged transaction.");
+    let status_style = if app.status_message.is_some() {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    let status = Paragraph::new(Span::styled(status_text, status_style))
+        .block(Block::default().title(" Status ").borders(Borders::ALL));
+    frame.render_widget(status, chunks[1]);
+
+    let history_items: Vec<ListItem> = if app.recent_history.is_empty() {
+        vec![ListItem::new("No previous transactions in this workspace.")]
+    } else {
+        app.recent_history
+            .iter()
+            .rev()
+            .take(8)
+            .map(|rec| {
+                let note = rec.summary.as_deref().unwrap_or("-");
+                ListItem::new(format!("{} [{}] {}", rec.id, rec.state, note))
+            })
+            .collect()
+    };
+    let history = List::new(history_items).block(
+        Block::default()
+            .title(" Recent Transactions ")
+            .borders(Borders::ALL),
+    );
+    frame.render_widget(history, chunks[2]);
+}
+
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let hints = match app.screen {
+        #[cfg(feature = "agent")]
         Screen::TaskInput => "Enter: run task | Esc / Ctrl+C: quit | F1: help",
+        #[cfg(feature = "agent")]
         Screen::Progress => "Esc / r: cancel to preview | q: quit | ?: help",
-        Screen::Review => "c: commit | r: rewind | space: select | q: quit | ?: help",
+        Screen::Review if app.review.is_some() => {
+            "c: commit | r: rewind | space: select | g: refresh | q: quit | ?: help"
+        }
+        Screen::Review => "g: refresh | u: undo last committed | q / Esc: quit | ?: help",
     };
     let footer = Paragraph::new(hints)
         .style(Style::default().fg(Color::Gray))
@@ -327,26 +399,36 @@ fn draw_help_modal(frame: &mut Frame, area: Rect) {
     let modal = centered_rect(70, 60, area);
     frame.render_widget(Clear, modal);
 
-    let lines = vec![
+    #[allow(unused_mut)]
+    let mut lines = vec![
         Line::from(Span::styled(
             "dryrun TUI Keybindings",
             Style::default().add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
+    ];
+
+    #[cfg(feature = "agent")]
+    lines.extend([
         Line::from("Task Screen:"),
         Line::from("  Enter          Submit task to shadow workspace"),
         Line::from("  Esc / Ctrl+C   Quit dryrun"),
         Line::from("  F1             Toggle this help"),
         Line::from(""),
-        Line::from("Progress & Review Screens:"),
+    ]);
+
+    lines.extend([
+        Line::from("Review Screen:"),
         Line::from("  Space          Toggle file selection"),
         Line::from("  c              Commit selected changes"),
         Line::from("  r              Rewind / discard transaction"),
+        Line::from("  g / F5         Refresh staged transactions"),
+        Line::from("  u              Stage undo for latest committed tx"),
         Line::from("  q              Quit dryrun"),
         Line::from("  ? / F1         Toggle this help"),
         Line::from(""),
         Line::from("Press ?, Esc, or Enter to close."),
-    ];
+    ]);
 
     let help = Paragraph::new(lines)
         .wrap(Wrap { trim: false })

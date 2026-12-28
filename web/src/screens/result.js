@@ -71,12 +71,17 @@ export function renderResultScreen({ result, onUndo, onNewTask, onViewHistory })
       variant: "secondary",
       onClick: onViewHistory,
     }),
-    createButton({
-      label: "New Task",
-      variant: "primary",
-      onClick: onNewTask,
-    }),
   ];
+
+  if (onNewTask) {
+    actions.push(
+      createButton({
+        label: "New Task",
+        variant: "primary",
+        onClick: onNewTask,
+      })
+    );
+  }
 
   if (result.outcome === "committed") {
     actions.unshift(

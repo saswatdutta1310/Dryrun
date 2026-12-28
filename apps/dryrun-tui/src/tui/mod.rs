@@ -5,22 +5,27 @@ pub mod terminal;
 pub mod ui;
 
 use std::path::PathBuf;
+#[cfg(feature = "agent")]
 use std::sync::mpsc;
+#[cfg(feature = "agent")]
 use std::thread;
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyEventKind};
+#[cfg(feature = "agent")]
 use dryrun_agent::{AgentError, AgentOutcome, CancelHandle, run_task_with_cancel};
-use dryrun_api::{ShadowEngine, TxId};
+use dryrun_api::{ShadowEngine, TxId, TxState};
 use dryrun_core::WorkspaceEngine;
 
 use crate::cli::CliError;
+#[cfg(feature = "agent")]
 use crate::llm::resolve_provider_from_env;
 use crate::render::build_review_card;
 use crate::tui::app::{App, AppAction};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::ui::draw;
 
+#[cfg(feature = "agent")]
 type TaskResultPayload = (WorkspaceEngine, Result<AgentOutcome, AgentError>);
 
 /// Runs the interactive ratatui + crossterm TUI in `root` using `engine`.
@@ -29,8 +34,13 @@ pub fn run_tui(root: PathBuf, engine: WorkspaceEngine) -> Result<(), CliError> {
     let initial_history = engine.history().unwrap_or_default();
     let mut app = App::new(root, initial_history);
 
+    #[cfg(not(feature = "agent"))]
+    load_active_tx_into_review(&mut app, &engine);
+
     let mut engine_slot = Some(engine);
+    #[cfg(feature = "agent")]
     let mut task_rx: Option<mpsc::Receiver<TaskResultPayload>> = None;
+    #[cfg(feature = "agent")]
     let mut worker_handle: Option<thread::JoinHandle<()>> = None;
 
     loop {
@@ -44,6 +54,7 @@ pub fn run_tui(root: PathBuf, engine: WorkspaceEngine) -> Result<(), CliError> {
                 )
             })?;
 
+        #[cfg(feature = "agent")]
         if let Some(rx) = &task_rx
             && let Ok((returned_engine, outcome_res)) = rx.try_recv()
         {
@@ -115,7 +126,7 @@ pub fn run_tui(root: PathBuf, engine: WorkspaceEngine) -> Result<(), CliError> {
                         .as_ref()
                         .and_then(|e| e.history().ok())
                         .unwrap_or_default();
-                    app.return_to_task_input(Some(format!("Task failed: {err}")), history);
+                    app.return_to_idle(Some(format!("Task failed: {err}")), history);
                 }
             }
             continue;
@@ -129,6 +140,7 @@ pub fn run_tui(root: PathBuf, engine: WorkspaceEngine) -> Result<(), CliError> {
         })?;
 
         if !has_event {
+            #[cfg(feature = "agent")]
             app.tick();
             continue;
         }
@@ -146,7 +158,9 @@ pub fn run_tui(root: PathBuf, engine: WorkspaceEngine) -> Result<(), CliError> {
             match app.handle_key(key) {
                 AppAction::None => {}
                 AppAction::Quit => break,
+                #[cfg(feature = "agent")]
                 AppAction::CancelTask => {}
+                #[cfg(feature = "agent")]
                 AppAction::SubmitTask(prompt) => {
                     let resolved = match resolve_provider_from_env(None) {
                         Ok(r) => r,
@@ -189,6 +203,48 @@ pub fn run_tui(root: PathBuf, engine: WorkspaceEngine) -> Result<(), CliError> {
                     });
                     worker_handle = Some(handle);
                 }
+                AppAction::Refresh => {
+                    if let Some(eng) = &engine_slot {
+                        app.recent_history = eng.history().unwrap_or_default();
+                        load_active_tx_into_review(&mut app, eng);
+                    }
+                }
+                AppAction::UndoLatest => {
+                    if let Some(eng) = &mut engine_slot {
+                        let latest_committed = eng
+                            .history()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .rev()
+                            .find(|r| r.state == TxState::Committed)
+                            .map(|r| r.id);
+                        match latest_committed {
+                            Some(target_tx) => match eng.undo(target_tx) {
+                                Ok(undo_tx) => {
+                                    enter_review_or_error(
+                                        &mut app,
+                                        Some(eng),
+                                        undo_tx,
+                                        |app, card| {
+                                            app.enter_review_partial(
+                                                card,
+                                                format!("Undo transaction {undo_tx} for {target_tx} ready for review."),
+                                            );
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    app.status_message =
+                                        Some(format!("Undo failed for {target_tx}: {e}"));
+                                }
+                            },
+                            None => {
+                                app.status_message =
+                                    Some("No committed transaction available to undo.".to_owned());
+                            }
+                        }
+                    }
+                }
                 AppAction::Rewind => {
                     if let (Some(eng), Some(review)) = (&mut engine_slot, &app.review) {
                         let tx = review.tx;
@@ -197,7 +253,7 @@ pub fn run_tui(root: PathBuf, engine: WorkspaceEngine) -> Result<(), CliError> {
                             Err(e) => format!("Rewind failed for {tx}: {e}"),
                         };
                         let history = eng.history().unwrap_or_default();
-                        app.return_to_task_input(Some(msg), history);
+                        app.return_to_idle(Some(msg), history);
                     }
                 }
                 AppAction::Commit(selection) => {
@@ -211,7 +267,7 @@ pub fn run_tui(root: PathBuf, engine: WorkspaceEngine) -> Result<(), CliError> {
                                     report.skipped.len()
                                 );
                                 let history = eng.history().unwrap_or_default();
-                                app.return_to_task_input(Some(msg), history);
+                                app.return_to_idle(Some(msg), history);
                             }
                             Ok(report) => {
                                 let paths: Vec<&str> =
@@ -231,11 +287,29 @@ pub fn run_tui(root: PathBuf, engine: WorkspaceEngine) -> Result<(), CliError> {
         }
     }
 
+    #[cfg(feature = "agent")]
     if let Some(handle) = worker_handle.take() {
         let _ = handle.join();
     }
 
     Ok(())
+}
+
+fn load_active_tx_into_review(app: &mut App, engine: &WorkspaceEngine) {
+    let active_tx = engine
+        .history()
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .find(|r| !r.state.is_terminal())
+        .map(|r| r.id);
+    if let Some(tx) = active_tx {
+        enter_review_or_error(app, Some(engine), tx, |app, card| {
+            app.enter_review_partial(card, format!("Loaded staged transaction {tx} for review."));
+        });
+    } else {
+        app.review = None;
+    }
 }
 
 fn enter_review_or_error(
@@ -245,7 +319,7 @@ fn enter_review_or_error(
     on_card: impl FnOnce(&mut App, crate::render::ReviewCard),
 ) {
     let Some(eng) = engine else {
-        app.return_to_task_input(
+        app.return_to_idle(
             Some("Engine unavailable after task.".to_owned()),
             Vec::new(),
         );
@@ -255,7 +329,7 @@ fn enter_review_or_error(
         Ok(card) => on_card(app, card),
         Err(err) => {
             let history = eng.history().unwrap_or_default();
-            app.return_to_task_input(
+            app.return_to_idle(
                 Some(format!("Failed to build review card for {tx}: {err}")),
                 history,
             );
@@ -265,9 +339,11 @@ fn enter_review_or_error(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "agent")]
     use std::path::PathBuf;
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    #[cfg(feature = "agent")]
     use dryrun_agent::CancelHandle;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -291,6 +367,66 @@ mod tests {
         out
     }
 
+    #[cfg(not(feature = "agent"))]
+    #[test]
+    fn review_only_mode_renders_empty_and_staged_review_flow() {
+        use std::fs;
+
+        use dryrun_api::{RelPath, Selection, ShadowEngine};
+        use dryrun_core::{StoreConfig, WorkspaceEngine};
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let root = dir.path().join("root");
+        let data = dir.path().join("data");
+        let _ = fs::create_dir_all(&root);
+        let _ = fs::create_dir_all(&data);
+
+        let mut engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)
+            .unwrap_or_else(|e| panic!("open engine: {e}"));
+
+        let mut app = App::new(root.clone(), Vec::new());
+        assert_eq!(app.screen, Screen::Review);
+        assert!(app.review.is_none());
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal =
+            Terminal::new(backend).unwrap_or_else(|e| panic!("test backend failed: {e}"));
+        terminal
+            .draw(|f| draw(f, &app))
+            .unwrap_or_else(|e| panic!("draw empty review failed: {e}"));
+        let empty_text = buffer_text(&terminal);
+        assert!(empty_text.contains("[REVIEW]"));
+        assert!(empty_text.contains("Waiting for Staged Changes"));
+        assert!(!empty_text.contains("[TASK]"));
+
+        // Stage a change externally (e.g. via dryrun-mcp) and refresh.
+        let tx = engine.begin().unwrap_or_else(|e| panic!("begin: {e}"));
+        engine
+            .write(
+                tx,
+                &RelPath::new("staged.txt").unwrap_or_else(|e| panic!("relpath: {e}")),
+                b"hello from mcp\n",
+            )
+            .unwrap_or_else(|e| panic!("write: {e}"));
+
+        assert_eq!(app.handle_key(key(KeyCode::Char('g'))), AppAction::Refresh);
+        super::load_active_tx_into_review(&mut app, &engine);
+        assert!(app.review.is_some());
+
+        terminal
+            .draw(|f| draw(f, &app))
+            .unwrap_or_else(|e| panic!("draw staged review failed: {e}"));
+        let review_text = buffer_text(&terminal);
+        assert!(review_text.contains("staged.txt"));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('c'))),
+            AppAction::Commit(Selection::All)
+        );
+        assert_eq!(app.handle_key(key(KeyCode::Char('r'))), AppAction::Rewind);
+        assert_eq!(app.handle_key(key(KeyCode::Char('q'))), AppAction::Quit);
+    }
+
+    #[cfg(feature = "agent")]
     #[test]
     fn task_screen_typing_and_submit_flow() {
         let mut app = App::new(PathBuf::from("/tmp/workspace"), Vec::new());
@@ -312,6 +448,7 @@ mod tests {
         assert!(app.input.is_empty());
     }
 
+    #[cfg(feature = "agent")]
     #[test]
     fn renders_task_progress_and_help_screens_on_test_backend() {
         let backend = TestBackend::new(80, 24);
@@ -362,6 +499,7 @@ mod tests {
         assert!(cancel.is_cancelled());
     }
 
+    #[cfg(feature = "agent")]
     #[test]
     fn review_view_renders_diffs_risks_and_handles_select_commit_rewind() {
         use std::fs;

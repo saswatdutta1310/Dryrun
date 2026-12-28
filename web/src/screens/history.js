@@ -9,7 +9,8 @@ import { renderEmptyState } from "./states.js";
  * @param {(q: string) => void} opts.onQueryChange
  * @param {(txId: string) => void} opts.onInspect
  * @param {(txId: string) => void} opts.onUndo
- * @param {() => void} opts.onNewTask
+ * @param {(() => void) | null} opts.onNewTask
+ * @param {() => void} [opts.onRefresh]
  * @returns {HTMLElement}
  */
 export function renderHistoryScreen({
@@ -19,6 +20,7 @@ export function renderHistoryScreen({
   onInspect,
   onUndo,
   onNewTask,
+  onRefresh,
 }) {
   const root = document.createElement("div");
   root.className = "screen-stack";
@@ -42,13 +44,23 @@ export function renderHistoryScreen({
 
   if (records.length === 0) {
     root.appendChild(
-      renderEmptyState({
-        title: "No transactions yet",
-        description:
-          "Start a new task to stage and preview changes safely in a shadow workspace.",
-        actionLabel: "Start New Task",
-        onAction: onNewTask,
-      })
+      renderEmptyState(
+        onNewTask
+          ? {
+              title: "No transactions yet",
+              description:
+                "Start a new task to stage and preview changes safely in a shadow workspace.",
+              actionLabel: "Start New Task",
+              onAction: onNewTask,
+            }
+          : {
+              title: "No transactions yet",
+              description:
+                "Connect your own agent via dryrun-mcp (or run dryrun begin/write) to stage and preview changes.",
+              actionLabel: onRefresh ? "Refresh" : undefined,
+              onAction: onRefresh,
+            }
+      )
     );
     return root;
   }

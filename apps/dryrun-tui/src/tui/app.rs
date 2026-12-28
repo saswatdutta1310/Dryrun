@@ -1,9 +1,11 @@
 //! Interactive TUI application state and key handling.
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "agent")]
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+#[cfg(feature = "agent")]
 use dryrun_agent::{AgentOutcome, CancelHandle};
 use dryrun_api::{RelPath, Selection, TxId, TxRecord};
 use dryrun_diff::{
@@ -16,7 +18,9 @@ use crate::render::ReviewCard;
 /// Active screen in the TUI state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
+    #[cfg(feature = "agent")]
     TaskInput,
+    #[cfg(feature = "agent")]
     Progress,
     Review,
 }
@@ -26,13 +30,18 @@ pub enum Screen {
 pub enum AppAction {
     None,
     Quit,
+    #[cfg(feature = "agent")]
     SubmitTask(String),
+    #[cfg(feature = "agent")]
     CancelTask,
+    Refresh,
+    UndoLatest,
     Rewind,
     Commit(Selection),
 }
 
 /// Progress tracking state while an agent task is running.
+#[cfg(feature = "agent")]
 #[derive(Debug, Clone)]
 pub struct ProgressState {
     pub prompt: String,
@@ -43,6 +52,7 @@ pub struct ProgressState {
     pub cancel_handle: CancelHandle,
 }
 
+#[cfg(feature = "agent")]
 impl ProgressState {
     #[must_use]
     pub fn new(prompt: String, cancel_handle: CancelHandle) -> Self {
@@ -306,32 +316,42 @@ pub struct App {
     pub root: PathBuf,
     pub screen: Screen,
     pub show_help: bool,
+    #[cfg(feature = "agent")]
     pub input: String,
+    #[cfg(feature = "agent")]
     pub cursor_byte: usize,
     pub status_message: Option<String>,
     pub recent_history: Vec<TxRecord>,
+    #[cfg(feature = "agent")]
     pub progress: Option<ProgressState>,
     pub review: Option<ReviewState>,
 }
 
 impl App {
-    /// Creates a new [`App`] starting on the task input screen.
+    /// Creates a new [`App`].
     #[must_use]
     pub fn new(root: PathBuf, recent_history: Vec<TxRecord>) -> Self {
         Self {
             root,
+            #[cfg(feature = "agent")]
             screen: Screen::TaskInput,
+            #[cfg(not(feature = "agent"))]
+            screen: Screen::Review,
             show_help: false,
+            #[cfg(feature = "agent")]
             input: String::new(),
+            #[cfg(feature = "agent")]
             cursor_byte: 0,
             status_message: None,
             recent_history,
+            #[cfg(feature = "agent")]
             progress: None,
             review: None,
         }
     }
 
     /// Transitions into the progress screen for `prompt`.
+    #[cfg(feature = "agent")]
     pub fn start_progress(&mut self, prompt: String, cancel_handle: CancelHandle) {
         self.status_message = None;
         self.progress = Some(ProgressState::new(prompt, cancel_handle));
@@ -339,6 +359,7 @@ impl App {
     }
 
     /// Advances the progress spinner tick counter.
+    #[cfg(feature = "agent")]
     pub fn tick(&mut self) {
         if let Some(progress) = &mut self.progress {
             progress.ticks = progress.ticks.wrapping_add(1);
@@ -346,6 +367,7 @@ impl App {
     }
 
     /// Transitions into the review screen after a task completes in `PREVIEW`.
+    #[cfg(feature = "agent")]
     pub fn enter_review_from_outcome(&mut self, card: ReviewCard, outcome: &AgentOutcome) {
         self.progress = None;
         self.review = Some(ReviewState::from_card(
@@ -358,31 +380,46 @@ impl App {
         self.screen = Screen::Review;
     }
 
-    /// Transitions into the review screen when a partial run stopped in `PREVIEW`.
+    /// Transitions into the review screen when a transaction is ready in `PREVIEW`.
     pub fn enter_review_partial(&mut self, card: ReviewCard, notice: String) {
-        self.progress = None;
+        #[cfg(feature = "agent")]
+        {
+            self.progress = None;
+        }
         self.review = Some(ReviewState::from_card(
             card,
             notice.clone(),
             0,
             0,
-            Some(notice),
+            if notice.is_empty() {
+                None
+            } else {
+                Some(notice)
+            },
         ));
         self.screen = Screen::Review;
     }
 
-    /// Returns to the task input screen with an optional status message.
-    pub fn return_to_task_input(&mut self, message: Option<String>, history: Vec<TxRecord>) {
-        self.progress = None;
+    /// Returns to the idle screen with an optional status message and refreshed history.
+    pub fn return_to_idle(&mut self, message: Option<String>, history: Vec<TxRecord>) {
+        #[cfg(feature = "agent")]
+        {
+            self.progress = None;
+            self.screen = Screen::TaskInput;
+        }
+        #[cfg(not(feature = "agent"))]
+        {
+            self.screen = Screen::Review;
+        }
         self.review = None;
         self.status_message = message;
         self.recent_history = history;
-        self.screen = Screen::TaskInput;
     }
 
     /// Handles a terminal key event and returns the resulting [`AppAction`].
     pub fn handle_key(&mut self, key: KeyEvent) -> AppAction {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            #[cfg(feature = "agent")]
             if let Some(progress) = &self.progress {
                 progress.cancel_handle.cancel();
             }
@@ -401,12 +438,15 @@ impl App {
         }
 
         match self.screen {
+            #[cfg(feature = "agent")]
             Screen::TaskInput => self.handle_task_input_key(key),
+            #[cfg(feature = "agent")]
             Screen::Progress => self.handle_progress_key(key),
             Screen::Review => self.handle_review_key(key),
         }
     }
 
+    #[cfg(feature = "agent")]
     fn handle_task_input_key(&mut self, key: KeyEvent) -> AppAction {
         match key.code {
             KeyCode::Esc => AppAction::Quit,
@@ -482,6 +522,7 @@ impl App {
         }
     }
 
+    #[cfg(feature = "agent")]
     fn handle_progress_key(&mut self, key: KeyEvent) -> AppAction {
         match key.code {
             KeyCode::Char('?') | KeyCode::F(1) => {
@@ -511,7 +552,16 @@ impl App {
 
     fn handle_review_key(&mut self, key: KeyEvent) -> AppAction {
         let Some(review) = &mut self.review else {
-            return AppAction::None;
+            return match key.code {
+                KeyCode::Char('?') | KeyCode::F(1) => {
+                    self.show_help = true;
+                    AppAction::None
+                }
+                KeyCode::Char('q') | KeyCode::Esc => AppAction::Quit,
+                KeyCode::Char('g') | KeyCode::F(5) => AppAction::Refresh,
+                KeyCode::Char('u') => AppAction::UndoLatest,
+                _ => AppAction::None,
+            };
         };
 
         match key.code {
@@ -520,6 +570,7 @@ impl App {
                 AppAction::None
             }
             KeyCode::Char('q') => AppAction::Quit,
+            KeyCode::Char('g') | KeyCode::F(5) => AppAction::Refresh,
             KeyCode::Char('r') => AppAction::Rewind,
             KeyCode::Char(' ') => {
                 if let Some(item) = review.items.get_mut(review.selected_index) {

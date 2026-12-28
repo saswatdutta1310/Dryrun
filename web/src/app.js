@@ -13,7 +13,8 @@ import { renderTaskScreen } from "./screens/task.js";
 import { getTheme, initTheme, toggleTheme } from "./theme.js";
 
 const appState = {
-  screen: "task",
+  screen: "review",
+  agentEnabled: false,
   viewMode: "loading", // "live" | "loading" | "empty" | "error"
   workspace: "",
   taskPrompt: "",
@@ -55,6 +56,7 @@ async function apiJson(path, options = {}) {
 }
 
 function applyServerState(data) {
+  appState.agentEnabled = Boolean(data.agentEnabled);
   appState.workspace = data.workspace || "";
   appState.history = data.history || [];
 
@@ -72,7 +74,7 @@ function applyServerState(data) {
   }
 
   const active = data.activeTask;
-  if (active && active.status === "running") {
+  if (appState.agentEnabled && active && active.status === "running") {
     appState.taskPrompt = active.task || "";
     appState.progressSteps = active.steps || [];
     appState.progressCompleted = active.completedSteps || 0;
@@ -82,7 +84,7 @@ function applyServerState(data) {
     return;
   }
 
-  if (active && active.status === "error") {
+  if (appState.agentEnabled && active && active.status === "error") {
     clearTimer();
     appState.errorWhat = active.error || "Task failed.";
     appState.errorNext = "Check your task or LLM configuration and try again.";
@@ -97,7 +99,9 @@ function applyServerState(data) {
   } else {
     clearTimer();
     appState.viewMode = "live";
-    if (appState.screen === "progress" || appState.screen === "review") {
+    if (!appState.agentEnabled && (appState.screen === "task" || appState.screen === "progress")) {
+      appState.screen = "review";
+    } else if (appState.agentEnabled && (appState.screen === "progress" || appState.screen === "review")) {
       appState.screen = "task";
     }
   }
@@ -138,13 +142,19 @@ function renderHeader() {
   const nav = document.getElementById("app-nav");
   if (nav) {
     nav.replaceChildren();
-    const tabs = [
-      { id: "task", label: "New Task" },
-      { id: "progress", label: "Progress" },
-      { id: "review", label: "Review" },
-      { id: "result", label: "Result" },
-      { id: "history", label: "History" },
-    ];
+    const tabs = appState.agentEnabled
+      ? [
+          { id: "task", label: "New Task" },
+          { id: "progress", label: "Progress" },
+          { id: "review", label: "Review" },
+          { id: "result", label: "Result" },
+          { id: "history", label: "History" },
+        ]
+      : [
+          { id: "review", label: "Review" },
+          { id: "result", label: "Result" },
+          { id: "history", label: "History" },
+        ];
     for (const tab of tabs) {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -221,17 +231,29 @@ function renderApp() {
 
   if (appState.viewMode === "empty") {
     main.appendChild(
-      renderEmptyState({
-        title: "No staged changes in this workspace",
-        description:
-          "Your real folder and shadow workspace are identical. Start a task to stage edits safely.",
-        actionLabel: "Start New Task",
-        onAction: () => {
-          appState.viewMode = "live";
-          appState.screen = "task";
-          renderApp();
-        },
-      })
+      renderEmptyState(
+        appState.agentEnabled
+          ? {
+              title: "No staged changes in this workspace",
+              description:
+                "Your real folder and shadow workspace are identical. Start a task to stage edits safely.",
+              actionLabel: "Start New Task",
+              onAction: () => {
+                appState.viewMode = "live";
+                appState.screen = "task";
+                renderApp();
+              },
+            }
+          : {
+              title: "No staged changes in this workspace",
+              description:
+                "Connect your own agent via dryrun-mcp (or run dryrun begin/write), then refresh to review. Only edits made through Dryrun tools are protected.",
+              actionLabel: "Refresh",
+              onAction: () => {
+                refreshState();
+              },
+            }
+      )
     );
     return;
   }
@@ -240,13 +262,13 @@ function renderApp() {
     main.appendChild(
       renderErrorState({
         what: appState.errorWhat || "An unexpected error occurred.",
-        next: appState.errorNext || "Retry or return to the task screen.",
+        next: appState.errorNext || "Retry or return to the review screen.",
         onRetry: () => {
           refreshState();
         },
         onReset: () => {
           appState.viewMode = "live";
-          appState.screen = "task";
+          appState.screen = appState.agentEnabled ? "task" : "review";
           renderApp();
         },
       })
@@ -254,7 +276,7 @@ function renderApp() {
     return;
   }
 
-  if (appState.screen === "task") {
+  if (appState.agentEnabled && appState.screen === "task") {
     main.appendChild(
       renderTaskScreen({
         workspace: appState.workspace,
@@ -262,7 +284,7 @@ function renderApp() {
         onStart: handleStartTask,
       })
     );
-  } else if (appState.screen === "progress") {
+  } else if (appState.agentEnabled && appState.screen === "progress") {
     main.appendChild(
       renderProgressScreen({
         txId: appState.activeTxId || "pending",
@@ -282,15 +304,27 @@ function renderApp() {
   } else if (appState.screen === "review") {
     if (!appState.tx) {
       main.appendChild(
-        renderEmptyState({
-          title: "No active transaction to review",
-          description: "Run a task first to stage changes in the shadow workspace.",
-          actionLabel: "Start New Task",
-          onAction: () => {
-            appState.screen = "task";
-            renderApp();
-          },
-        })
+        renderEmptyState(
+          appState.agentEnabled
+            ? {
+                title: "No active transaction to review",
+                description: "Run a task first to stage changes in the shadow workspace.",
+                actionLabel: "Start New Task",
+                onAction: () => {
+                  appState.screen = "task";
+                  renderApp();
+                },
+              }
+            : {
+                title: "No active transaction to review",
+                description:
+                  "Connect your own agent via dryrun-mcp (or run dryrun begin/write), then refresh to review. Only edits made through Dryrun tools are protected.",
+                actionLabel: "Refresh",
+                onAction: () => {
+                  refreshState();
+                },
+              }
+        )
       );
       return;
     }
@@ -379,7 +413,7 @@ function renderApp() {
     );
   } else if (appState.screen === "result") {
     if (!appState.result) {
-      appState.screen = "task";
+      appState.screen = appState.agentEnabled ? "task" : "review";
       renderApp();
       return;
     }
@@ -400,10 +434,12 @@ function renderApp() {
             renderApp();
           }
         },
-        onNewTask: () => {
-          appState.screen = "task";
-          renderApp();
-        },
+        onNewTask: appState.agentEnabled
+          ? () => {
+              appState.screen = "task";
+              renderApp();
+            }
+          : null,
         onViewHistory: () => {
           appState.screen = "history";
           renderApp();
@@ -430,7 +466,7 @@ function renderApp() {
             renderApp();
           } catch (err) {
             appState.errorWhat = err.message || "Failed to load transaction review.";
-            appState.errorNext = "Select an active transaction or start a new task.";
+            appState.errorNext = "Select an active transaction or refresh workspace state.";
             appState.viewMode = "error";
             renderApp();
           }
@@ -449,9 +485,14 @@ function renderApp() {
             renderApp();
           }
         },
-        onNewTask: () => {
-          appState.screen = "task";
-          renderApp();
+        onNewTask: appState.agentEnabled
+          ? () => {
+              appState.screen = "task";
+              renderApp();
+            }
+          : null,
+        onRefresh: () => {
+          refreshState();
         },
       })
     );
