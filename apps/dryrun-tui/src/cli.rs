@@ -4,11 +4,14 @@ use std::collections::BTreeSet;
 use std::env;
 use std::io::{BufRead, Write};
 
+use dryrun_agent::{AgentConfig, AgentError, run_task};
 use dryrun_api::{Error, RelPath, Resolution, Selection, ShadowEngine, TxId};
+use dryrun_core::WorkspaceEngine;
+use dryrun_llm::LlmProvider;
 
 use crate::render::{
-    build_review_card, format_engine_error, render_ack, render_begin, render_commit_report,
-    render_history, render_review_card, render_status,
+    build_review_card, format_engine_error, json_str, paint, render_ack, render_begin,
+    render_commit_report, render_history, render_review_card, render_status,
 };
 
 /// Output formatting configuration.
@@ -400,13 +403,161 @@ fn build_selection(
     Ok(Selection::Paths(selected))
 }
 
+/// Parsed arguments for `dryrun run "<task>"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunArgs {
+    pub task: String,
+    pub model: Option<String>,
+    pub config: OutputConfig,
+}
+
+/// Parses `dryrun run` arguments, returning `Ok(None)` if the command is not `run`.
+pub fn parse_run_args(
+    args: &[String],
+    base_config: &OutputConfig,
+) -> Result<Option<RunArgs>, CliError> {
+    let mut config = *base_config;
+    let mut model: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => config.json = true,
+            "--no-color" => config.no_color = true,
+            "--model" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    CliError::new(
+                        "Missing model name after '--model'.",
+                        "Pass a model name like '--model gpt-4o-mini'.",
+                    )
+                })?;
+                model = Some(val.clone());
+            }
+            other if other.starts_with('-') => {
+                if positional.first().map(String::as_str) == Some("run") {
+                    return Err(CliError::new(
+                        format!("Unknown flag '{other}' for 'run'."),
+                        "Run 'dryrun --help' to see supported flags.",
+                    ));
+                }
+            }
+            other => positional.push(other.to_owned()),
+        }
+        i += 1;
+    }
+
+    if positional.first().map(String::as_str) != Some("run") {
+        return Ok(None);
+    }
+
+    let task = positional[1..].join(" ").trim().to_owned();
+    if task.is_empty() {
+        return Err(CliError::new(
+            "Command 'run' requires a task description.",
+            "Run 'dryrun run \"<task>\"'.",
+        ));
+    }
+
+    Ok(Some(RunArgs {
+        task,
+        model,
+        config,
+    }))
+}
+
+/// Runs a one-shot agent task against `engine`, stops at `PREVIEW`, and writes the review card.
+pub fn run_one_shot_task(
+    engine: &mut WorkspaceEngine,
+    provider: &dyn LlmProvider,
+    agent_config: &AgentConfig,
+    task_prompt: &str,
+    output: &mut dyn Write,
+    config: &OutputConfig,
+) -> Result<(), CliError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| {
+            CliError::new(
+                format!("Failed to initialize async runtime: {e}."),
+                "Retry the command.",
+            )
+        })?;
+
+    let outcome = rt
+        .block_on(run_task(engine, provider, agent_config, task_prompt))
+        .map_err(|err| match err {
+            AgentError::Engine(e) => CliError::from(e),
+            AgentError::Llm(e) => CliError::new(
+                format!("LLM request failed: {e}."),
+                "Check OPENAI_API_KEY, DRYRUN_BASE_URL, and model configuration.",
+            ),
+            AgentError::Cancelled { tx } => CliError::new(
+                format!("Task {tx} was cancelled."),
+                format!("Run 'dryrun preview --tx {tx}' or 'dryrun rollback --tx {tx}'."),
+            ),
+            AgentError::StepLimitExceeded { tx, max_steps } => CliError::new(
+                format!("Task {tx} exceeded step limit ({max_steps}) and stopped at preview."),
+                format!("Run 'dryrun preview --tx {tx}' to inspect partial changes."),
+            ),
+            AgentError::TokenLimitExceeded {
+                tx,
+                used,
+                max_tokens,
+            } => CliError::new(
+                format!(
+                    "Task {tx} exceeded token limit ({used} > {max_tokens}) and stopped at preview."
+                ),
+                format!("Run 'dryrun preview --tx {tx}' to inspect partial changes."),
+            ),
+        })?;
+
+    let card = build_review_card(engine, outcome.tx)?;
+
+    if config.json {
+        writeln!(
+            output,
+            "{{\"ok\":true,\"command\":\"run\",\"tx\":{},\"state\":{},\"steps_taken\":{},\"total_tokens\":{},\"assistant_message\":{},\"review\":{}}}",
+            json_str(&outcome.tx.to_string()),
+            json_str(&outcome.final_state.to_string()),
+            outcome.steps_taken,
+            outcome.total_tokens.total_tokens,
+            json_str(&outcome.assistant_message),
+            render_review_card(&card, config).trim_end()
+        )
+        .map_err(io_err)?;
+        return Ok(());
+    }
+
+    let tag = paint("[PREVIEW]", "36;1", config);
+    writeln!(
+        output,
+        "{tag} Task stopped at preview for {} ({} step(s), {} token(s)).",
+        outcome.tx, outcome.steps_taken, outcome.total_tokens.total_tokens
+    )
+    .map_err(io_err)?;
+    if !outcome.assistant_message.trim().is_empty() {
+        writeln!(output, "Summary note: {}", outcome.assistant_message.trim()).map_err(io_err)?;
+    }
+    write!(output, "{}", render_review_card(&card, config)).map_err(io_err)?;
+    writeln!(
+        output,
+        "Next: run 'dryrun commit --tx {}' to apply or 'dryrun rollback --tx {}' to discard.",
+        outcome.tx, outcome.tx
+    )
+    .map_err(io_err)?;
+    Ok(())
+}
+
 /// Writes CLI help text to `output`.
 pub fn write_help(output: &mut dyn Write) -> std::io::Result<()> {
     writeln!(
         output,
         "dryrun — shadow workspace transaction CLI\n\
-         Commands: begin, status, write, rm, mv, preview, commit, resolve, rollback, undo, history\n\
-         Flags: --root <dir>, --data-dir <dir>, --tx <id>, --only <path>, --exclude <path>, --yes, --json, --no-color, --help, --version"
+         Commands: run \"<task>\", begin, status, write, rm, mv, preview, commit, resolve, rollback, undo, history\n\
+         Flags: --root <dir>, --data-dir <dir>, --model <name>, --tx <id>, --only <path>, --exclude <path>, --yes, --json, --no-color, --help, --version"
     )
 }
 
@@ -528,6 +679,129 @@ mod tests {
             b"v2-shadow"
         );
         assert!(root.join("drop.txt").is_file());
+
+        let _ = fs::remove_dir_all(root.parent().unwrap_or(&root));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_run_args_validates_task_and_flags() {
+        let base = OutputConfig::default();
+        let empty = vec!["run".to_owned()];
+        assert!(parse_run_args(&empty, &base).is_err());
+
+        let valid = vec![
+            "run".to_owned(),
+            "--model".to_owned(),
+            "custom-model".to_owned(),
+            "--json".to_owned(),
+            "create hello.txt".to_owned(),
+        ];
+        let parsed = parse_run_args(&valid, &base)
+            .unwrap_or_else(|e| panic!("parse_run_args failed: {e:?}"))
+            .unwrap_or_else(|| panic!("expected Some(RunArgs)"));
+        assert_eq!(parsed.task, "create hello.txt");
+        assert_eq!(parsed.model.as_deref(), Some("custom-model"));
+        assert!(parsed.config.json);
+    }
+
+    #[test]
+    fn run_one_shot_task_stops_at_preview_and_leaves_workspace_untouched() -> Result<(), CliError> {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+        use dryrun_api::TxState;
+        use dryrun_llm::{
+            BoxEventStream, CompletionRequest, LlmError, LlmProvider, StreamEvent, TokenUsage,
+        };
+        use futures::stream;
+
+        struct ScriptedProvider {
+            responses: Mutex<VecDeque<Vec<StreamEvent>>>,
+        }
+
+        #[async_trait]
+        impl LlmProvider for ScriptedProvider {
+            fn name(&self) -> &str {
+                "scripted"
+            }
+
+            async fn stream_completion(
+                &self,
+                _request: CompletionRequest,
+            ) -> Result<BoxEventStream<'_>, LlmError> {
+                let events = self
+                    .responses
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pop_front()
+                    .unwrap_or_default();
+                Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+            }
+        }
+
+        let (root, data) = test_dirs("oneshot").map_err(io_err)?;
+        let mut engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)?;
+
+        let provider = ScriptedProvider {
+            responses: Mutex::new(VecDeque::from([
+                vec![
+                    StreamEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some("call_1".to_owned()),
+                        name: Some("shadow_write".to_owned()),
+                        arguments_delta:
+                            "{\"path\":\"hello.txt\",\"contents\":\"hello from dryrun\\n\"}"
+                                .to_owned(),
+                    },
+                    StreamEvent::Usage(TokenUsage {
+                        prompt_tokens: 10,
+                        completion_tokens: 5,
+                        total_tokens: 15,
+                    }),
+                    StreamEvent::Done {
+                        finish_reason: Some("tool_calls".to_owned()),
+                    },
+                ],
+                vec![
+                    StreamEvent::TextDelta("Created hello.txt in shadow workspace.".to_owned()),
+                    StreamEvent::Usage(TokenUsage {
+                        prompt_tokens: 12,
+                        completion_tokens: 8,
+                        total_tokens: 20,
+                    }),
+                    StreamEvent::Done {
+                        finish_reason: Some("stop".to_owned()),
+                    },
+                ],
+            ])),
+        };
+
+        let mut output = Vec::new();
+        let cfg = OutputConfig {
+            json: false,
+            no_color: true,
+        };
+        run_one_shot_task(
+            &mut engine,
+            &provider,
+            &AgentConfig::new("test-model"),
+            "add hello.txt",
+            &mut output,
+            &cfg,
+        )?;
+
+        let rendered = String::from_utf8_lossy(&output);
+        assert!(rendered.contains("[PREVIEW] Task stopped at preview for tx-1"));
+        assert!(rendered.contains("=== Review Card: tx-1 ==="));
+        assert!(rendered.contains("[+] hello.txt"));
+        assert!(rendered.contains("dryrun commit --tx tx-1"));
+
+        // Real workspace must remain untouched; transaction must be in PREVIEW.
+        assert!(!root.join("hello.txt").exists());
+        let status = engine.status(TxId::new(1))?;
+        assert_eq!(status.state, TxState::Preview);
 
         let _ = fs::remove_dir_all(root.parent().unwrap_or(&root));
         Ok(())

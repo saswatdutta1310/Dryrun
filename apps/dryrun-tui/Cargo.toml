@@ -21,7 +21,9 @@ ratatui = "0.29"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
+async-trait = "0.1"
 dryrun-testkit = { path = "../../crates/dryrun-testkit" }
+futures = "0.3"
 
 [lints]
 workspace = true

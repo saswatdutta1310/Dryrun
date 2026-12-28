@@ -577,6 +577,7 @@ version = "0.1.0"
 name = "dryrun-tui"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "crossterm",
  "dryrun-agent",
  "dryrun-api",
@@ -584,6 +585,7 @@ dependencies = [
  "dryrun-diff",
  "dryrun-llm",
  "dryrun-testkit",
+ "futures",
  "ratatui",
  "tokio",
 ]

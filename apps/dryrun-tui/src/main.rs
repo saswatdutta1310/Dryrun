@@ -6,7 +6,8 @@ use std::process;
 use dryrun_core::shadow::WorkspaceEngine;
 use dryrun_core::{StoreConfig, default_data_dir};
 use dryrun_tui::cli::write_help;
-use dryrun_tui::{CliError, OutputConfig, run_with_io};
+use dryrun_tui::llm::resolve_provider_from_env;
+use dryrun_tui::{CliError, OutputConfig, parse_run_args, run_one_shot_task, run_with_io};
 
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -51,6 +52,35 @@ fn main() {
     let mut input = stdin.lock();
     let stdout = io::stdout();
     let mut output = stdout.lock();
+
+    match parse_run_args(&forwarded_args, &config) {
+        Ok(Some(run_args)) => {
+            let resolved = match resolve_provider_from_env(run_args.model.as_deref()) {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = err.write_to(&mut io::stderr(), &run_args.config);
+                    process::exit(1);
+                }
+            };
+            if let Err(err) = run_one_shot_task(
+                &mut engine,
+                resolved.provider.as_ref(),
+                &resolved.agent_config,
+                &run_args.task,
+                &mut output,
+                &run_args.config,
+            ) {
+                let _ = err.write_to(&mut io::stderr(), &run_args.config);
+                process::exit(1);
+            }
+            return;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            let _ = err.write_to(&mut io::stderr(), &config);
+            process::exit(1);
+        }
+    }
 
     if let Err(err) = run_with_io(
         &forwarded_args,
