@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dryrun_api::{Error, TxId, TxState};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::event::{EVENT_KIND_STATE_TRANSITION, TxEvent};
 use crate::migrations;
 use crate::state::validate_transition;
 
@@ -236,12 +237,121 @@ impl Store {
                 message: format!("failed to update state for {id}: {e}"),
             })?;
 
+        db_tx
+            .execute(
+                "INSERT INTO events (tx_id, kind, from_state, to_state, detail, created_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                params![
+                    raw_id,
+                    EVENT_KIND_STATE_TRANSITION,
+                    state_to_str(from),
+                    state_to_str(to),
+                    now
+                ],
+            )
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to record state transition event for {id}: {e}"),
+            })?;
+
         db_tx.commit().map_err(|e| Error::Engine {
             path: None,
             message: format!("failed to commit state transition for {id}: {e}"),
         })?;
 
         Ok(to)
+    }
+
+    /// Records a custom event for an existing transaction `id`.
+    pub fn record_event(
+        &mut self,
+        id: TxId,
+        kind: &str,
+        detail: Option<&str>,
+    ) -> Result<u64, Error> {
+        self.transaction_state(id)?;
+        let raw_id = i64::try_from(id.as_u64()).map_err(|_| Error::TxNotFound(id))?;
+        let now = unix_timestamp_secs()?;
+
+        self.conn
+            .execute(
+                "INSERT INTO events (tx_id, kind, from_state, to_state, detail, created_at)
+                 VALUES (?1, ?2, NULL, NULL, ?3, ?4)",
+                params![raw_id, kind, detail, now],
+            )
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to record event for {id}: {e}"),
+            })?;
+
+        let raw_event_id = self.conn.last_insert_rowid();
+        u64::try_from(raw_event_id).map_err(|_| Error::Engine {
+            path: None,
+            message: format!("invalid event row id: {raw_event_id}"),
+        })
+    }
+
+    /// Returns all recorded events for transaction `id` in insertion order.
+    pub fn events(&self, id: TxId) -> Result<Vec<TxEvent>, Error> {
+        self.transaction_state(id)?;
+        let raw_id = i64::try_from(id.as_u64()).map_err(|_| Error::TxNotFound(id))?;
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, kind, from_state, to_state, detail, created_at
+                 FROM events
+                 WHERE tx_id = ?1
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to prepare events query for {id}: {e}"),
+            })?;
+
+        let rows = stmt
+            .query_map([raw_id], |row| {
+                let raw_event_id: i64 = row.get(0)?;
+                let kind: String = row.get(1)?;
+                let from_raw: Option<String> = row.get(2)?;
+                let to_raw: Option<String> = row.get(3)?;
+                let detail: Option<String> = row.get(4)?;
+                let created_at: i64 = row.get(5)?;
+                Ok((raw_event_id, kind, from_raw, to_raw, detail, created_at))
+            })
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to query events for {id}: {e}"),
+            })?;
+
+        let mut events = Vec::new();
+        for row_result in rows {
+            let (raw_event_id, kind, from_raw, to_raw, detail, created_at) =
+                row_result.map_err(|e| Error::Engine {
+                    path: None,
+                    message: format!("failed to read event row for {id}: {e}"),
+                })?;
+
+            let event_id = u64::try_from(raw_event_id).map_err(|_| Error::Engine {
+                path: None,
+                message: format!("invalid event row id: {raw_event_id}"),
+            })?;
+
+            let from_state = from_raw.as_deref().map(parse_state).transpose()?;
+            let to_state = to_raw.as_deref().map(parse_state).transpose()?;
+
+            events.push(TxEvent {
+                id: event_id,
+                tx_id: id,
+                kind,
+                from_state,
+                to_state,
+                detail,
+                created_at,
+            });
+        }
+
+        Ok(events)
     }
 
     #[cfg(test)]
@@ -527,6 +637,9 @@ mod tests {
                     assert_eq!(result, Ok(to), "expected {from} -> {to} to succeed");
                     assert_eq!(store.transaction_state(tx), Ok(to));
                 } else {
+                    let before_events = store
+                        .events(tx)
+                        .unwrap_or_else(|e| panic!("events before: {e}"));
                     assert!(
                         matches!(
                             result,
@@ -540,7 +653,89 @@ mod tests {
                         Ok(from),
                         "refused transition {from} -> {to} must not mutate state"
                     );
+                    assert_eq!(
+                        store.events(tx),
+                        Ok(before_events),
+                        "refused transition {from} -> {to} must not log an event"
+                    );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn records_state_transition_and_custom_events() {
+        use crate::event::EVENT_KIND_STATE_TRANSITION;
+        use dryrun_api::{Error, TxId};
+
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+
+        let tx = {
+            let mut store = Store::open(StoreConfig::new(dir.path()))
+                .unwrap_or_else(|e| panic!("open store: {e}"));
+
+            let tx = store
+                .create_transaction(workspace.path())
+                .unwrap_or_else(|e| panic!("create tx: {e}"));
+            assert_eq!(store.events(tx), Ok(Vec::new()));
+
+            assert_eq!(store.transition(tx, TxState::Running), Ok(TxState::Running));
+            assert_eq!(store.transition(tx, TxState::Preview), Ok(TxState::Preview));
+            assert!(store.transition(tx, TxState::Committed).is_err());
+            assert!(
+                store
+                    .record_event(tx, "checkpoint_created", Some("cp-1"))
+                    .is_ok()
+            );
+            assert_eq!(
+                store.transition(tx, TxState::Preflight),
+                Ok(TxState::Preflight)
+            );
+            assert_eq!(
+                store.transition(tx, TxState::Committing),
+                Ok(TxState::Committing)
+            );
+            assert_eq!(
+                store.transition(tx, TxState::Committed),
+                Ok(TxState::Committed)
+            );
+            tx
+        };
+
+        // Reopen store to confirm events are persisted on disk.
+        let store = Store::open(StoreConfig::new(dir.path()))
+            .unwrap_or_else(|e| panic!("reopen store: {e}"));
+
+        assert_eq!(
+            store.events(TxId::new(9999)),
+            Err(Error::TxNotFound(TxId::new(9999)))
+        );
+
+        let events = store
+            .events(tx)
+            .unwrap_or_else(|e| panic!("read events: {e}"));
+        assert_eq!(events.len(), 6);
+
+        let expected_pairs = [
+            (Some(TxState::Begin), Some(TxState::Running)),
+            (Some(TxState::Running), Some(TxState::Preview)),
+            (None, None),
+            (Some(TxState::Preview), Some(TxState::Preflight)),
+            (Some(TxState::Preflight), Some(TxState::Committing)),
+            (Some(TxState::Committing), Some(TxState::Committed)),
+        ];
+
+        for (idx, (from, to)) in expected_pairs.into_iter().enumerate() {
+            assert_eq!(events[idx].tx_id, tx);
+            assert_eq!(events[idx].from_state, from);
+            assert_eq!(events[idx].to_state, to);
+            if from.is_some() {
+                assert_eq!(events[idx].kind, EVENT_KIND_STATE_TRANSITION);
+                assert_eq!(events[idx].detail, None);
+            } else {
+                assert_eq!(events[idx].kind, "checkpoint_created");
+                assert_eq!(events[idx].detail.as_deref(), Some("cp-1"));
             }
         }
     }
