@@ -1,6 +1,5 @@
 import { createButton } from "./components.js";
 import { createIcon } from "./icons.js";
-import { INITIAL_HISTORY, INITIAL_TRANSACTION, PROGRESS_STEPS } from "./data.js";
 import { renderHistoryScreen } from "./screens/history.js";
 import { renderProgressScreen } from "./screens/progress.js";
 import { renderResultScreen } from "./screens/result.js";
@@ -14,29 +13,120 @@ import { renderTaskScreen } from "./screens/task.js";
 import { getTheme, initTheme, toggleTheme } from "./theme.js";
 
 const appState = {
-  screen: "review",
-  viewMode: "live", // "live" | "loading" | "empty" | "error"
+  screen: "task",
+  viewMode: "loading", // "live" | "loading" | "empty" | "error"
+  workspace: "",
+  taskPrompt: "",
   historyQuery: "",
-  tx: structuredClone(INITIAL_TRANSACTION),
-  activeFileId: INITIAL_TRANSACTION.files[2].id,
-  progressCompleted: PROGRESS_STEPS.length,
-  result: {
-    txId: "tx-1",
-    workspace: INITIAL_TRANSACTION.workspace,
-    outcome: "committed",
-    committed: INITIAL_TRANSACTION.files.filter((f) => f.selected),
-    skipped: INITIAL_TRANSACTION.files.filter((f) => !f.selected),
-  },
-  history: structuredClone(INITIAL_HISTORY),
+  tx: null,
+  activeFileId: null,
+  progressSteps: [],
+  progressCompleted: 0,
+  activeTxId: null,
+  result: null,
+  history: [],
+  errorWhat: "",
+  errorNext: "",
 };
 
-let progressTimer = null;
+let pollTimer = null;
 
 function clearTimer() {
-  if (progressTimer !== null) {
-    window.clearInterval(progressTimer);
-    progressTimer = null;
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
   }
+}
+
+async function apiJson(path, options = {}) {
+  const resp = await fetch(path, {
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      ...(options.headers || {}),
+    },
+    ...options,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.error || `Request failed (${resp.status})`);
+  }
+  return data;
+}
+
+function applyServerState(data) {
+  appState.workspace = data.workspace || "";
+  appState.history = data.history || [];
+
+  if (data.transaction) {
+    appState.tx = data.transaction;
+    if (
+      !appState.activeFileId ||
+      !appState.tx.files.some((f) => f.id === appState.activeFileId)
+    ) {
+      appState.activeFileId = appState.tx.files[0]?.id || null;
+    }
+  } else {
+    appState.tx = null;
+    appState.activeFileId = null;
+  }
+
+  const active = data.activeTask;
+  if (active && active.status === "running") {
+    appState.taskPrompt = active.task || "";
+    appState.progressSteps = active.steps || [];
+    appState.progressCompleted = active.completedSteps || 0;
+    appState.activeTxId = active.txId || null;
+    appState.viewMode = "live";
+    appState.screen = "progress";
+    return;
+  }
+
+  if (active && active.status === "error") {
+    clearTimer();
+    appState.errorWhat = active.error || "Task failed.";
+    appState.errorNext = "Check your task or LLM configuration and try again.";
+    appState.viewMode = "error";
+    return;
+  }
+
+  if (appState.tx) {
+    clearTimer();
+    appState.viewMode = "live";
+    appState.screen = "review";
+  } else {
+    clearTimer();
+    appState.viewMode = "live";
+    if (appState.screen === "progress" || appState.screen === "review") {
+      appState.screen = "task";
+    }
+  }
+}
+
+async function refreshState() {
+  try {
+    const data = await apiJson("/api/state");
+    applyServerState(data);
+  } catch (err) {
+    clearTimer();
+    appState.errorWhat = err.message || "Failed to load workspace state.";
+    appState.errorNext = "Ensure the local dryrun web server is still running.";
+    appState.viewMode = "error";
+  }
+  renderApp();
+}
+
+function startPolling() {
+  clearTimer();
+  pollTimer = window.setInterval(async () => {
+    try {
+      const data = await apiJson("/api/state");
+      applyServerState(data);
+      renderApp();
+    } catch {
+      // Keep polling transiently; manual retry handles hard failures.
+    }
+  }, 400);
 }
 
 function renderHeader() {
@@ -64,29 +154,8 @@ function renderHeader() {
         btn.setAttribute("aria-current", "page");
       }
       btn.addEventListener("click", () => {
-        clearTimer();
         appState.viewMode = "live";
         appState.screen = tab.id;
-        renderApp();
-      });
-      nav.appendChild(btn);
-    }
-
-    for (const stateTab of [
-      { id: "loading", label: "Loading State" },
-      { id: "empty", label: "Empty State" },
-      { id: "error", label: "Error State" },
-    ]) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "app-tab";
-      btn.textContent = stateTab.label;
-      if (appState.viewMode === stateTab.id) {
-        btn.setAttribute("aria-current", "page");
-      }
-      btn.addEventListener("click", () => {
-        clearTimer();
-        appState.viewMode = stateTab.id;
         renderApp();
       });
       nav.appendChild(btn);
@@ -112,21 +181,25 @@ function renderHeader() {
   }
 }
 
-function startSimulatedProgress({ workspace, task }) {
-  clearTimer();
-  appState.tx.workspace = workspace;
-  appState.tx.task = task;
-  appState.progressCompleted = 0;
+async function handleStartTask({ task }) {
+  appState.taskPrompt = task;
+  appState.viewMode = "live";
   appState.screen = "progress";
+  appState.progressCompleted = 0;
   renderApp();
 
-  progressTimer = window.setInterval(() => {
-    appState.progressCompleted += 1;
-    if (appState.progressCompleted >= PROGRESS_STEPS.length) {
-      clearTimer();
-    }
+  try {
+    await apiJson("/api/task", {
+      method: "POST",
+      body: JSON.stringify({ task }),
+    });
+    startPolling();
+  } catch (err) {
+    appState.errorWhat = err.message || "Failed to start task.";
+    appState.errorNext = "Set OPENAI_API_KEY or DRYRUN_BASE_URL and retry.";
+    appState.viewMode = "error";
     renderApp();
-  }, 350);
+  }
 }
 
 function renderApp() {
@@ -138,9 +211,9 @@ function renderApp() {
   if (appState.viewMode === "loading") {
     main.appendChild(
       renderLoadingState({
-        title: "Loading workspace diff…",
+        title: "Loading workspace state…",
         description:
-          "Comparing shadow files, spreadsheet formulas, and PDF page counts.",
+          "Connecting to the local shadow engine and inspecting workspace history.",
       })
     );
     return;
@@ -166,16 +239,14 @@ function renderApp() {
   if (appState.viewMode === "error") {
     main.appendChild(
       renderErrorState({
-        what: "Commit blocked: 'notes.txt' was edited outside the transaction while tx-1 was open.",
-        next: "Run 'dryrun resolve notes.txt --keep-mine|--keep-agent|--keep-both' or inspect the diff before retrying.",
+        what: appState.errorWhat || "An unexpected error occurred.",
+        next: appState.errorNext || "Retry or return to the task screen.",
         onRetry: () => {
-          appState.viewMode = "live";
-          appState.screen = "review";
-          renderApp();
+          refreshState();
         },
         onReset: () => {
           appState.viewMode = "live";
-          appState.screen = "review";
+          appState.screen = "task";
           renderApp();
         },
       })
@@ -186,41 +257,48 @@ function renderApp() {
   if (appState.screen === "task") {
     main.appendChild(
       renderTaskScreen({
-        workspace: appState.tx.workspace,
-        task: appState.tx.task,
-        onStart: startSimulatedProgress,
+        workspace: appState.workspace,
+        task: appState.taskPrompt,
+        onStart: handleStartTask,
       })
     );
   } else if (appState.screen === "progress") {
     main.appendChild(
       renderProgressScreen({
-        txId: appState.tx.id,
-        task: appState.tx.task,
-        steps: PROGRESS_STEPS,
+        txId: appState.activeTxId || "pending",
+        task: appState.taskPrompt,
+        steps: appState.progressSteps,
         completedSteps: appState.progressCompleted,
         onOpenReview: () => {
-          appState.screen = "review";
-          renderApp();
+          refreshState();
         },
-        onCancel: () => {
+        onCancel: async () => {
           clearTimer();
-          appState.result = {
-            txId: appState.tx.id,
-            workspace: appState.tx.workspace,
-            outcome: "rolled_back",
-            committed: [],
-            skipped: appState.tx.files,
-          };
-          appState.screen = "result";
-          renderApp();
+          await apiJson("/api/task/cancel", { method: "POST" }).catch(() => {});
+          await refreshState();
         },
       })
     );
   } else if (appState.screen === "review") {
+    if (!appState.tx) {
+      main.appendChild(
+        renderEmptyState({
+          title: "No active transaction to review",
+          description: "Run a task first to stage changes in the shadow workspace.",
+          actionLabel: "Start New Task",
+          onAction: () => {
+            appState.screen = "task";
+            renderApp();
+          },
+        })
+      );
+      return;
+    }
+
     main.appendChild(
       renderReviewScreen({
         tx: appState.tx,
-        activeFileId: appState.activeFileId,
+        activeFileId: appState.activeFileId || appState.tx.files[0]?.id,
         onSelectFile: (fileId) => {
           appState.activeFileId = fileId;
           renderApp();
@@ -234,39 +312,93 @@ function renderApp() {
           for (const f of appState.tx.files) f.selected = approveAll;
           renderApp();
         },
-        onCommitSelected: () => {
-          const committed = appState.tx.files.filter((f) => f.selected);
+        onCommitSelected: async () => {
+          const selected = appState.tx.files.filter((f) => f.selected);
           const skipped = appState.tx.files.filter((f) => !f.selected);
-          appState.result = {
-            txId: appState.tx.id,
-            workspace: appState.tx.workspace,
-            outcome: "committed",
-            committed,
-            skipped,
-          };
-          appState.screen = "result";
-          renderApp();
+          const selectedPaths = selected.map((f) => f.rawPath);
+          try {
+            const res = await apiJson(
+              `/api/transactions/${encodeURIComponent(appState.tx.id)}/commit`,
+              {
+                method: "POST",
+                body: JSON.stringify({ selectedPaths }),
+              }
+            );
+            if (!res.ok && res.conflicts && res.conflicts.length > 0) {
+              appState.errorWhat = `Commit blocked by conflict(s): ${res.conflicts.join(", ")}`;
+              appState.errorNext =
+                "Resolve conflicts with 'dryrun resolve' or rollback this transaction.";
+              appState.viewMode = "error";
+              renderApp();
+              return;
+            }
+            appState.result = {
+              txId: res.txId,
+              workspace: res.workspace,
+              outcome: "committed",
+              committed: selected,
+              skipped,
+            };
+            appState.tx = null;
+            appState.screen = "result";
+            await refreshState();
+            appState.screen = "result";
+            renderApp();
+          } catch (err) {
+            appState.errorWhat = err.message || "Commit failed.";
+            appState.errorNext = "Inspect the transaction state and retry.";
+            appState.viewMode = "error";
+            renderApp();
+          }
         },
-        onRollback: () => {
-          appState.result = {
-            txId: appState.tx.id,
-            workspace: appState.tx.workspace,
-            outcome: "rolled_back",
-            committed: [],
-            skipped: appState.tx.files,
-          };
-          appState.screen = "result";
-          renderApp();
+        onRollback: async () => {
+          try {
+            const res = await apiJson(
+              `/api/transactions/${encodeURIComponent(appState.tx.id)}/rollback`,
+              { method: "POST" }
+            );
+            appState.result = {
+              txId: res.txId,
+              workspace: res.workspace,
+              outcome: "rolled_back",
+              committed: [],
+              skipped: appState.tx.files,
+            };
+            appState.tx = null;
+            await refreshState();
+            appState.screen = "result";
+            renderApp();
+          } catch (err) {
+            appState.errorWhat = err.message || "Rollback failed.";
+            appState.errorNext = "Retry or check transaction history.";
+            appState.viewMode = "error";
+            renderApp();
+          }
         },
       })
     );
   } else if (appState.screen === "result") {
+    if (!appState.result) {
+      appState.screen = "task";
+      renderApp();
+      return;
+    }
     main.appendChild(
       renderResultScreen({
         result: appState.result,
-        onUndo: () => {
-          appState.screen = "review";
-          renderApp();
+        onUndo: async () => {
+          try {
+            await apiJson(
+              `/api/transactions/${encodeURIComponent(appState.result.txId)}/undo`,
+              { method: "POST" }
+            );
+            await refreshState();
+          } catch (err) {
+            appState.errorWhat = err.message || "Undo failed.";
+            appState.errorNext = "Check transaction history and retry.";
+            appState.viewMode = "error";
+            renderApp();
+          }
         },
         onNewTask: () => {
           appState.screen = "task";
@@ -287,21 +419,35 @@ function renderApp() {
           appState.historyQuery = q;
           renderApp();
         },
-        onInspect: () => {
-          appState.screen = "review";
-          renderApp();
+        onInspect: async (txId) => {
+          try {
+            const review = await apiJson(
+              `/api/transactions/${encodeURIComponent(txId)}/review`
+            );
+            appState.tx = review;
+            appState.activeFileId = review.files[0]?.id || null;
+            appState.screen = "review";
+            renderApp();
+          } catch (err) {
+            appState.errorWhat = err.message || "Failed to load transaction review.";
+            appState.errorNext = "Select an active transaction or start a new task.";
+            appState.viewMode = "error";
+            renderApp();
+          }
         },
-        onUndo: (txId) => {
-          appState.history.unshift({
-            id: `tx-undo-${appState.history.length}`,
-            state: "PREVIEW",
-            workspace: appState.tx.workspace,
-            summary: `Inverse undo transaction for ${txId}`,
-            timestamp: "Just now",
-            canUndo: false,
-          });
-          appState.screen = "review";
-          renderApp();
+        onUndo: async (txId) => {
+          try {
+            await apiJson(
+              `/api/transactions/${encodeURIComponent(txId)}/undo`,
+              { method: "POST" }
+            );
+            await refreshState();
+          } catch (err) {
+            appState.errorWhat = err.message || "Undo failed.";
+            appState.errorNext = "Check transaction state and retry.";
+            appState.viewMode = "error";
+            renderApp();
+          }
         },
         onNewTask: () => {
           appState.screen = "task";
@@ -314,3 +460,4 @@ function renderApp() {
 
 initTheme();
 renderApp();
+refreshState();

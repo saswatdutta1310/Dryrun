@@ -10,10 +10,18 @@ use axum::extract::{Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
+use dryrun_agent::CancelHandle;
+use dryrun_core::WorkspaceEngine;
+use dryrun_llm::LlmProvider;
 use serde::Deserialize;
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 
+use crate::api::{
+    TaskProgressState, cancel_task, commit_tx, get_review, get_state, rollback_tx, start_task,
+    undo_tx,
+};
 use crate::assets::lookup_asset;
 use crate::auth::{
     COOKIE_NAME, SessionToken, apply_security_headers, extract_header_token,
@@ -21,11 +29,30 @@ use crate::auth::{
 };
 
 /// Shared state for the authenticated local web server.
-#[derive(Clone)]
 pub struct WebState {
     pub token: SessionToken,
     pub port: u16,
     pub root: PathBuf,
+    pub engine: Arc<Mutex<WorkspaceEngine>>,
+    pub task_state: Arc<Mutex<TaskProgressState>>,
+    pub cancel_handle: Arc<Mutex<Option<CancelHandle>>>,
+    pub provider_override: Option<Arc<dyn LlmProvider + Send + Sync>>,
+}
+
+impl WebState {
+    /// Creates a new [`WebState`] for `root` and `engine`.
+    #[must_use]
+    pub fn new(token: SessionToken, port: u16, root: PathBuf, engine: WorkspaceEngine) -> Self {
+        Self {
+            token,
+            port,
+            root,
+            engine: Arc::new(Mutex::new(engine)),
+            task_state: Arc::new(Mutex::new(TaskProgressState::default())),
+            cancel_handle: Arc::new(Mutex::new(None)),
+            provider_override: None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -38,6 +65,13 @@ pub fn build_router(state: Arc<WebState>) -> Router {
     Router::new()
         .route("/", get(serve_index))
         .route("/api/health", get(api_health))
+        .route("/api/state", get(get_state))
+        .route("/api/task", post(start_task))
+        .route("/api/task/cancel", post(cancel_task))
+        .route("/api/transactions/{id}/review", get(get_review))
+        .route("/api/transactions/{id}/commit", post(commit_tx))
+        .route("/api/transactions/{id}/rollback", post(rollback_tx))
+        .route("/api/transactions/{id}/undo", post(undo_tx))
         .fallback(serve_static)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -193,22 +227,49 @@ fn error_response(status: StatusCode, msg: &'static str) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    use axum::body::Body;
+    use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode, header};
+    use dryrun_api::{RelPath, ShadowEngine};
+    use dryrun_core::{StoreConfig, WorkspaceEngine};
     use tower::ServiceExt;
 
     use super::{WebState, build_router};
     use crate::auth::{STRICT_CSP, SessionToken};
 
-    fn test_state() -> Arc<WebState> {
-        Arc::new(WebState {
-            token: SessionToken::from_raw("test-secret-token-123456"),
-            port: 43210,
-            root: PathBuf::from("/tmp/workspace"),
-        })
+    fn test_dirs(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "dryrun_web_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let root = base.join("root");
+        let data = base.join("data");
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::create_dir_all(&root);
+        let _ = fs::create_dir_all(&data);
+        (base, root, data)
+    }
+
+    fn test_state() -> (PathBuf, Arc<WebState>) {
+        let (base, root, data) = test_dirs("auth");
+        let engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)
+            .unwrap_or_else(|e| panic!("open engine: {e}"));
+        let state = Arc::new(WebState::new(
+            SessionToken::from_raw("test-secret-token-123456"),
+            43210,
+            root,
+            engine,
+        ));
+        (base, state)
     }
 
     #[test]
@@ -220,7 +281,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn refuses_missing_or_wrong_token_and_bad_host_or_origin() {
-        let app = build_router(test_state());
+        let (base, state) = test_state();
+        let app = build_router(state);
 
         // 1. Missing token on root -> 401
         let req = Request::builder()
@@ -277,11 +339,13 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("oneshot: {e}"));
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn authenticates_valid_session_and_sets_strict_csp_and_cookie() {
-        let app = build_router(test_state());
+        let (base, state) = test_state();
+        let app = build_router(state);
 
         let req = Request::builder()
             .uri("/?token=test-secret-token-123456")
@@ -307,5 +371,62 @@ mod tests {
             .unwrap_or("");
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("SameSite=Strict"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn engine_state_review_and_commit_flow() {
+        let (base, state) = test_state();
+        let root = state.root.clone();
+        {
+            let mut eng = state.engine.lock().await;
+            let tx = eng.begin().unwrap_or_else(|e| panic!("begin: {e}"));
+            eng.write(
+                tx,
+                &RelPath::new("hello.txt").unwrap_or_else(|e| panic!("relpath: {e}")),
+                b"hello world\n",
+            )
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        }
+
+        let app = build_router(state);
+
+        let state_req = Request::builder()
+            .uri("/api/state")
+            .header(header::HOST, "127.0.0.1:43210")
+            .header(header::AUTHORIZATION, "Bearer test-secret-token-123456")
+            .body(Body::empty())
+            .unwrap_or_else(|e| panic!("build req: {e}"));
+        let state_resp = app
+            .clone()
+            .oneshot(state_req)
+            .await
+            .unwrap_or_else(|e| panic!("oneshot: {e}"));
+        assert_eq!(state_resp.status(), StatusCode::OK);
+        let body = to_bytes(state_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap_or_else(|e| panic!("read body: {e}"));
+        let json: serde_json::Value =
+            serde_json::from_slice(&body).unwrap_or_else(|e| panic!("json: {e}"));
+        assert_eq!(json["transaction"]["id"], "tx-1");
+        assert_eq!(json["transaction"]["files"][0]["rawPath"], "hello.txt");
+        assert!(!root.join("hello.txt").exists());
+
+        let commit_req = Request::builder()
+            .method("POST")
+            .uri("/api/transactions/tx-1/commit")
+            .header(header::HOST, "127.0.0.1:43210")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, "Bearer test-secret-token-123456")
+            .body(Body::from(r#"{"selectedPaths":["hello.txt"]}"#))
+            .unwrap_or_else(|e| panic!("build commit req: {e}"));
+        let commit_resp = app
+            .oneshot(commit_req)
+            .await
+            .unwrap_or_else(|e| panic!("oneshot commit: {e}"));
+        assert_eq!(commit_resp.status(), StatusCode::OK);
+        assert!(root.join("hello.txt").is_file());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
