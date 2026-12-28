@@ -5,16 +5,19 @@ use std::path::PathBuf;
 
 use dryrun_api::{Change, CommitReport, Error, ReadView, ShadowEngine, TxId, TxRecord, TxStatus};
 use dryrun_diff::{
-    DiffSummary, RiskFlag, RiskKind, detect_secrets_in_bytes, diff_trees, summarize_tree_diff,
+    CellSnapshot, CellValue, DiffSummary, FileContentChange, LineChangeKind, PdfDiff,
+    PdfTextStatus, RiskFlag, RiskKind, SheetChangeKind, TextDiff, TreeChange, TreeDiff, XlsxDiff,
+    detect_secrets_in_bytes, diff_trees, summarize_tree_diff,
 };
 
 use crate::cli::OutputConfig;
 
 /// Structured review card data for a transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReviewCard {
     pub tx: TxId,
     pub summary: DiffSummary,
+    pub tree_diff: TreeDiff,
     pub risk_flags: Vec<RiskFlag>,
     pub added: Vec<String>,
     pub modified: Vec<String>,
@@ -84,6 +87,7 @@ pub fn build_review_card(engine: &dyn ShadowEngine, tx: TxId) -> Result<ReviewCa
     Ok(ReviewCard {
         tx,
         summary,
+        tree_diff,
         risk_flags,
         added,
         modified,
@@ -169,7 +173,156 @@ pub fn render_review_card(card: &ReviewCard, config: &OutputConfig) -> String {
         }
     }
 
+    render_document_diffs(&card.tree_diff, config, &mut out);
     out
+}
+
+fn render_document_diffs(tree_diff: &TreeDiff, config: &OutputConfig, out: &mut String) {
+    let modified: Vec<(&std::path::Path, &FileContentChange)> = tree_diff
+        .changes
+        .iter()
+        .filter_map(|c| match c {
+            TreeChange::Modified { path, change } => Some((path.as_path(), change)),
+            _ => None,
+        })
+        .collect();
+
+    if modified.is_empty() {
+        return;
+    }
+
+    out.push_str(&paint("Document Diffs:", "1", config));
+    out.push('\n');
+
+    for (path, change) in modified {
+        out.push_str(&format!("  --- {} ---\n", path.display()));
+        match change {
+            FileContentChange::Text(text) => render_text_diff_lines(text, config, out),
+            FileContentChange::Xlsx(xlsx) => render_xlsx_diff_lines(xlsx, out),
+            FileContentChange::Pdf(pdf) => render_pdf_diff_lines(pdf, config, out),
+            FileContentChange::Binary(bin) => {
+                let delta = if bin.size_delta > 0 {
+                    format!("+{}", bin.size_delta)
+                } else {
+                    bin.size_delta.to_string()
+                };
+                out.push_str(&format!(
+                    "    [BINARY: {}] {} -> {} bytes ({delta} bytes)\n",
+                    bin.new.kind, bin.old.size, bin.new.size
+                ));
+            }
+        }
+    }
+}
+
+fn render_text_diff_lines(text: &TextDiff, config: &OutputConfig, out: &mut String) {
+    if text.truncated {
+        out.push_str("    [TRUNCATED] Line diff exceeded size bounds.\n");
+        return;
+    }
+    for hunk in &text.hunks {
+        out.push_str(&format!(
+            "    @@ -{},{} +{},{} @@\n",
+            hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+        ));
+        for line in &hunk.lines {
+            match line.kind {
+                LineChangeKind::Context => {
+                    out.push_str(&format!("      {}\n", line.content));
+                }
+                LineChangeKind::Removed => {
+                    let marker = paint("-", "31", config);
+                    out.push_str(&format!("    {marker} {}\n", line.content));
+                }
+                LineChangeKind::Added => {
+                    let marker = paint("+", "32", config);
+                    let display_line = if detect_secrets_in_bytes(
+                        std::path::Path::new("line"),
+                        line.content.as_bytes(),
+                    )
+                    .is_empty()
+                    {
+                        line.content.as_str()
+                    } else {
+                        "[REDACTED: likely secret]"
+                    };
+                    out.push_str(&format!("    {marker} {display_line}\n"));
+                }
+            }
+        }
+    }
+}
+
+fn render_xlsx_diff_lines(xlsx: &XlsxDiff, out: &mut String) {
+    if let Some(err) = &xlsx.error {
+        out.push_str(&format!("    [ERROR] {err}\n"));
+        return;
+    }
+    if xlsx.bytes_differ_without_parsed_diff {
+        out.push_str("    [NOTE] Raw bytes differ; cell values and formulas are identical.\n");
+        return;
+    }
+    for sheet in &xlsx.sheets {
+        let kind = match sheet.kind {
+            SheetChangeKind::Added => "added",
+            SheetChangeKind::Removed => "removed",
+            SheetChangeKind::Modified => "modified",
+        };
+        out.push_str(&format!("    Sheet '{}' ({kind}):\n", sheet.name));
+        for cell in &sheet.cell_diffs {
+            let old_str = cell
+                .old
+                .as_ref()
+                .map_or_else(|| "<empty>".to_owned(), format_cell_snapshot);
+            let new_str = cell
+                .new
+                .as_ref()
+                .map_or_else(|| "<empty>".to_owned(), format_cell_snapshot);
+            out.push_str(&format!("      {}: {old_str} -> {new_str}\n", cell.address));
+        }
+    }
+}
+
+fn format_cell_snapshot(cell: &CellSnapshot) -> String {
+    let val = match &cell.value {
+        CellValue::Empty => "<empty>".to_owned(),
+        CellValue::Int(v) => v.to_string(),
+        CellValue::Float(v) => v.to_string(),
+        CellValue::Text(s) => format!("\"{s}\""),
+        CellValue::Bool(b) => b.to_string(),
+        CellValue::DateTime(s) | CellValue::Error(s) => s.clone(),
+    };
+    match &cell.formula {
+        Some(f) => format!("{val} (formula: ={f})"),
+        None => val,
+    }
+}
+
+fn render_pdf_diff_lines(pdf: &PdfDiff, config: &OutputConfig, out: &mut String) {
+    out.push_str(&format!(
+        "    Pages: {} -> {}\n",
+        pdf.old
+            .page_count
+            .map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
+        pdf.new
+            .page_count
+            .map_or_else(|| "unknown".to_owned(), |n| n.to_string())
+    ));
+    for (label, status) in [("Old", &pdf.old.text_status), ("New", &pdf.new.text_status)] {
+        match status {
+            PdfTextStatus::Extracted => {}
+            PdfTextStatus::EmptyOrUnextractable { reason } | PdfTextStatus::Failed { reason } => {
+                out.push_str(&format!("    {label} text: {reason}\n"));
+            }
+        }
+    }
+    if let Some(text) = &pdf.text_diff
+        && !text.is_empty()
+    {
+        render_text_diff_lines(text, config, out);
+    } else if pdf.bytes_differ_without_extracted_diff {
+        out.push_str("    [NOTE] Raw PDF bytes differ without extracted text/page changes.\n");
+    }
 }
 
 pub fn render_begin(tx: TxId, config: &OutputConfig) -> String {

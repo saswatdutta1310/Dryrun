@@ -99,6 +99,11 @@ Changes by Action:
     [R] old_name.txt -> new_name.txt
   Deleted (1):
     [-] drop.txt
+Document Diffs:
+  --- notes.txt ---
+    @@ -1,1 +1,2 @@
+      line1
+    + line2
 ";
     assert_eq!(preview_out, expected_preview);
 
