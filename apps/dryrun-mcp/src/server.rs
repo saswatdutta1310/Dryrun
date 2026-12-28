@@ -666,4 +666,32 @@ mod tests {
         assert!(!root.join("notes_v2.txt").exists());
         let _ = fs::remove_dir_all(root.parent().unwrap_or(&root));
     }
+
+    #[test]
+    fn denies_unapproved_workspace_and_path_traversal() {
+        let (root, data) = test_dirs("deny_unapproved");
+        let outside = root
+            .parent()
+            .unwrap_or(&root)
+            .join("outside_unapproved_folder");
+        let _ = fs::create_dir_all(&outside);
+
+        let approved = ApprovedRoots::new(vec![root.clone()]).unwrap_or_else(|e| panic!("{e}"));
+        let server = DryrunMcpServer::new(approved, StoreConfig::new(&data));
+
+        let denied_begin = server.invoke_tool(
+            "begin",
+            Some(&obj(&[("workspace", &outside.display().to_string())])),
+        );
+        assert!(denied_begin.is_err());
+
+        assert!(server.invoke_tool("begin", None).is_ok());
+        let denied_read = server.invoke_tool(
+            "read",
+            Some(&obj(&[("tx", "tx-1"), ("path", "../outside.txt")])),
+        );
+        assert!(denied_read.is_err());
+
+        let _ = fs::remove_dir_all(root.parent().unwrap_or(&root));
+    }
 }
