@@ -30,7 +30,7 @@ fn main() {
         }
     };
 
-    let mut engine = match WorkspaceEngine::open(StoreConfig::new(data_dir), root) {
+    let mut engine = match WorkspaceEngine::open(StoreConfig::new(data_dir), root.clone()) {
         Ok(engine) => engine,
         Err(err) => {
             let cli_err = CliError::from(err);
@@ -38,6 +38,14 @@ fn main() {
             process::exit(1);
         }
     };
+
+    if forwarded_args.is_empty() {
+        if let Err(err) = dryrun_tui::tui::run_tui(root, engine) {
+            let _ = err.write_to(&mut io::stderr(), &config);
+            process::exit(1);
+        }
+        return;
+    }
 
     let stdin = io::stdin();
     let mut input = stdin.lock();
