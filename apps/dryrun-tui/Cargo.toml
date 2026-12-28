@@ -10,13 +10,17 @@ repository.workspace = true
 name = "dryrun"
 path = "src/main.rs"
 
+[features]
+default = []
+agent = ["dep:dryrun-agent", "dep:dryrun-llm", "dryrun-web/agent"]
+
 [dependencies]
 crossterm = "0.28"
-dryrun-agent = { path = "../../crates/dryrun-agent" }
+dryrun-agent = { path = "../../crates/dryrun-agent", optional = true }
 dryrun-api = { path = "../../crates/dryrun-api" }
 dryrun-core = { path = "../../crates/dryrun-core" }
 dryrun-diff = { path = "../../crates/dryrun-diff" }
-dryrun-llm = { path = "../../crates/dryrun-llm" }
+dryrun-llm = { path = "../../crates/dryrun-llm", optional = true }
 dryrun-web = { path = "../../crates/dryrun-web" }
 ratatui = "0.29"
 tokio = { version = "1", features = ["rt", "sync", "time"] }

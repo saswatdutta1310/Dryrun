@@ -8,6 +8,7 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+#[cfg(feature = "agent")]
 use dryrun_agent::{AgentConfig, AgentError, CancelHandle, run_task_with_cancel};
 use dryrun_api::{Change, ReadView, RelPath, Selection, ShadowEngine, TxId, TxState};
 use dryrun_core::WorkspaceEngine;
@@ -15,6 +16,7 @@ use dryrun_diff::{
     CellSnapshot, CellValue, FileContentChange, LineChangeKind, RiskKind, SheetChangeKind,
     TreeChange, detect_secrets_in_bytes, diff_trees, summarize_tree_diff,
 };
+#[cfg(feature = "agent")]
 use dryrun_llm::{ApiKey, LlmProvider, OpenAiConfig, OpenAiProvider};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -44,6 +46,7 @@ pub struct ProgressStepDto {
 #[serde(rename_all = "camelCase")]
 pub struct ApiStateResponse {
     pub workspace: String,
+    pub agent_enabled: bool,
     pub active_task: TaskProgressState,
     pub transaction: Option<ReviewTransactionDto>,
     pub history: Vec<HistoryRecordDto>,
@@ -127,6 +130,7 @@ pub struct SheetCellDiffDto {
     pub status: String,
 }
 
+#[cfg(feature = "agent")]
 #[derive(Debug, Deserialize)]
 pub struct StartTaskRequest {
     pub task: String,
@@ -174,6 +178,7 @@ pub async fn get_state(State(state): State<Arc<WebState>>) -> Response {
 
     Json(ApiStateResponse {
         workspace: state.root.display().to_string(),
+        agent_enabled: cfg!(feature = "agent"),
         active_task,
         transaction,
         history,
@@ -182,6 +187,7 @@ pub async fn get_state(State(state): State<Arc<WebState>>) -> Response {
 }
 
 /// `POST /api/task`
+#[cfg(feature = "agent")]
 pub async fn start_task(
     State(state): State<Arc<WebState>>,
     Json(req): Json<StartTaskRequest>,
@@ -284,6 +290,7 @@ pub async fn start_task(
 }
 
 /// `POST /api/task/cancel`
+#[cfg(feature = "agent")]
 pub async fn cancel_task(State(state): State<Arc<WebState>>) -> Response {
     let cancel_guard = state.cancel_handle.lock().await;
     if let Some(handle) = &*cancel_guard {
@@ -437,6 +444,7 @@ pub async fn undo_tx(
     .into_response()
 }
 
+#[cfg(feature = "agent")]
 fn resolve_provider(
     state: &WebState,
     model_override: Option<&str>,
@@ -477,6 +485,7 @@ fn resolve_provider(
     Ok((Arc::new(provider), AgentConfig::new(model)))
 }
 
+#[cfg(feature = "agent")]
 fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()

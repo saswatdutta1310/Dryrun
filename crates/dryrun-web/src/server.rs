@@ -12,17 +12,18 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
+#[cfg(feature = "agent")]
 use dryrun_agent::CancelHandle;
 use dryrun_core::WorkspaceEngine;
+#[cfg(feature = "agent")]
 use dryrun_llm::LlmProvider;
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
-use crate::api::{
-    TaskProgressState, cancel_task, commit_tx, get_review, get_state, rollback_tx, start_task,
-    undo_tx,
-};
+use crate::api::{TaskProgressState, commit_tx, get_review, get_state, rollback_tx, undo_tx};
+#[cfg(feature = "agent")]
+use crate::api::{cancel_task, start_task};
 use crate::assets::lookup_asset;
 use crate::auth::{
     COOKIE_NAME, SessionToken, apply_security_headers, extract_header_token,
@@ -36,7 +37,9 @@ pub struct WebState {
     pub root: PathBuf,
     pub engine: Arc<Mutex<WorkspaceEngine>>,
     pub task_state: Arc<Mutex<TaskProgressState>>,
+    #[cfg(feature = "agent")]
     pub cancel_handle: Arc<Mutex<Option<CancelHandle>>>,
+    #[cfg(feature = "agent")]
     pub provider_override: Option<Arc<dyn LlmProvider + Send + Sync>>,
     query_token_used: AtomicBool,
 }
@@ -51,7 +54,9 @@ impl WebState {
             root,
             engine: Arc::new(Mutex::new(engine)),
             task_state: Arc::new(Mutex::new(TaskProgressState::default())),
+            #[cfg(feature = "agent")]
             cancel_handle: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "agent")]
             provider_override: None,
             query_token_used: AtomicBool::new(false),
         }
@@ -65,16 +70,21 @@ struct TokenQuery {
 
 /// Builds the authenticated axum [`Router`] for `state`.
 pub fn build_router(state: Arc<WebState>) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/", get(serve_index))
         .route("/api/health", get(api_health))
         .route("/api/state", get(get_state))
-        .route("/api/task", post(start_task))
-        .route("/api/task/cancel", post(cancel_task))
         .route("/api/transactions/{id}/review", get(get_review))
         .route("/api/transactions/{id}/commit", post(commit_tx))
         .route("/api/transactions/{id}/rollback", post(rollback_tx))
-        .route("/api/transactions/{id}/undo", post(undo_tx))
+        .route("/api/transactions/{id}/undo", post(undo_tx));
+
+    #[cfg(feature = "agent")]
+    let router = router
+        .route("/api/task", post(start_task))
+        .route("/api/task/cancel", post(cancel_task));
+
+    router
         .fallback(serve_static)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -493,6 +503,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("read body: {e}"));
         let json: serde_json::Value =
             serde_json::from_slice(&body).unwrap_or_else(|e| panic!("json: {e}"));
+        assert_eq!(json["agentEnabled"], cfg!(feature = "agent"));
         assert_eq!(json["transaction"]["id"], "tx-1");
         assert_eq!(json["transaction"]["files"][0]["rawPath"], "hello.txt");
         assert!(!root.join("hello.txt").exists());

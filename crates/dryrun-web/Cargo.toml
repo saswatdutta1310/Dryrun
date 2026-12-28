@@ -6,13 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+agent = ["dep:dryrun-agent", "dep:dryrun-llm"]
+
 [dependencies]
 axum = "0.8"
-dryrun-agent = { path = "../dryrun-agent" }
+dryrun-agent = { path = "../dryrun-agent", optional = true }
 dryrun-api = { path = "../dryrun-api" }
 dryrun-core = { path = "../dryrun-core" }
 dryrun-diff = { path = "../dryrun-diff" }
-dryrun-llm = { path = "../dryrun-llm" }
+dryrun-llm = { path = "../dryrun-llm", optional = true }
 getrandom = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

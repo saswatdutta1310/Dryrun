@@ -4,15 +4,19 @@ use std::collections::BTreeSet;
 use std::env;
 use std::io::{BufRead, Write};
 
+#[cfg(feature = "agent")]
 use dryrun_agent::{AgentConfig, AgentError, run_task};
 use dryrun_api::{Error, RelPath, Resolution, Selection, ShadowEngine, TxId};
 use dryrun_core::WorkspaceEngine;
+#[cfg(feature = "agent")]
 use dryrun_llm::LlmProvider;
 
 use crate::render::{
-    build_review_card, format_engine_error, json_str, paint, render_ack, render_begin,
-    render_commit_report, render_history, render_review_card, render_status,
+    build_review_card, format_engine_error, render_ack, render_begin, render_commit_report,
+    render_history, render_review_card, render_status,
 };
+#[cfg(feature = "agent")]
+use crate::render::{json_str, paint};
 
 /// Output formatting configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -404,6 +408,7 @@ fn build_selection(
 }
 
 /// Parsed arguments for `dryrun run "<task>"`.
+#[cfg(feature = "agent")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunArgs {
     pub task: String,
@@ -412,6 +417,7 @@ pub struct RunArgs {
 }
 
 /// Parses `dryrun run` arguments, returning `Ok(None)` if the command is not `run`.
+#[cfg(feature = "agent")]
 pub fn parse_run_args(
     args: &[String],
     base_config: &OutputConfig,
@@ -468,6 +474,7 @@ pub fn parse_run_args(
 }
 
 /// Runs a one-shot agent task against `engine`, stops at `PREVIEW`, and writes the review card.
+#[cfg(feature = "agent")]
 pub fn run_one_shot_task(
     engine: &mut WorkspaceEngine,
     provider: &dyn LlmProvider,
@@ -559,6 +566,7 @@ pub fn run_one_shot_task(
 }
 
 /// Collects human-readable notices for any agent file-access attempts that were blocked.
+#[cfg_attr(not(feature = "agent"), allow(dead_code))]
 #[must_use]
 pub(crate) fn collect_blocked_accesses(engine: &WorkspaceEngine, tx: TxId) -> Vec<String> {
     let Ok(events) = engine.store().events(tx) else {
@@ -663,12 +671,25 @@ pub fn parse_web_args(args: &[String]) -> Result<Option<WebArgs>, CliError> {
 }
 
 /// Writes CLI help text to `output`.
+#[cfg(feature = "agent")]
 pub fn write_help(output: &mut dyn Write) -> std::io::Result<()> {
     writeln!(
         output,
         "dryrun — shadow workspace transaction CLI\n\
          Commands: run \"<task>\", web, begin, status, write, rm, mv, preview, commit, resolve, rollback, undo, history\n\
          Flags: --root <dir>, --data-dir <dir>, --model <name>, --port <n>, --no-open, --tx <id>, --only <path>, --exclude <path>, --yes, --json, --no-color, --help, --version"
+    )
+}
+
+#[cfg(not(feature = "agent"))]
+pub fn write_help(output: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(
+        output,
+        "dryrun — shadow workspace review & transaction CLI\n\
+         Install dryrun and dryrun-mcp, connect your own agent via dryrun-mcp, then review and commit in Dryrun.\n\
+         Note: Only edits made through Dryrun tools are protected.\n\
+         Commands: web, begin, status, write, rm, mv, preview, commit, resolve, rollback, undo, history\n\
+         Flags: --root <dir>, --data-dir <dir>, --port <n>, --no-open, --tx <id>, --only <path>, --exclude <path>, --yes, --json, --no-color, --help, --version"
     )
 }
 
@@ -789,6 +810,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "agent")]
     #[test]
     fn parse_run_args_validates_task_and_flags() {
         let base = OutputConfig::default();
@@ -810,6 +832,7 @@ mod tests {
         assert!(parsed.config.json);
     }
 
+    #[cfg(feature = "agent")]
     #[test]
     fn run_one_shot_task_stops_at_preview_and_leaves_workspace_untouched() -> Result<(), CliError> {
         use std::collections::VecDeque;
@@ -912,6 +935,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "agent")]
     #[test]
     fn run_one_shot_task_reports_blocked_agent_file_access() -> Result<(), CliError> {
         use std::collections::VecDeque;

@@ -6,10 +6,11 @@ use std::process;
 use dryrun_core::shadow::WorkspaceEngine;
 use dryrun_core::{StoreConfig, default_data_dir};
 use dryrun_tui::cli::write_help;
+#[cfg(feature = "agent")]
 use dryrun_tui::llm::resolve_provider_from_env;
-use dryrun_tui::{
-    CliError, OutputConfig, parse_run_args, parse_web_args, run_one_shot_task, run_with_io,
-};
+use dryrun_tui::{CliError, OutputConfig, parse_web_args, run_with_io};
+#[cfg(feature = "agent")]
+use dryrun_tui::{parse_run_args, run_one_shot_task};
 
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -73,6 +74,7 @@ fn main() {
     let stdout = io::stdout();
     let mut output = stdout.lock();
 
+    #[cfg(feature = "agent")]
     match parse_run_args(&forwarded_args, &config) {
         Ok(Some(run_args)) => {
             let resolved = match resolve_provider_from_env(run_args.model.as_deref()) {
