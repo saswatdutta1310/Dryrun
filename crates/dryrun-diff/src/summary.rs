@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::binary::BinarySummary;
 use crate::pdf::{PdfDiff, PdfTextStatus};
+use crate::risk::{RiskFlag, detect_risk_flags};
 use crate::tree::{FileContentChange, FileInfo, FileKind, TreeChange, TreeDiff};
 use crate::xlsx::{SheetChangeKind, XlsxDiff};
 
@@ -32,6 +33,8 @@ pub struct DiffSummary {
     pub renamed_files: usize,
     /// Per-file plain-language descriptions.
     pub items: Vec<FileSummaryLine>,
+    /// Risk flags detected from the diff data.
+    pub risk_flags: Vec<RiskFlag>,
 }
 
 impl fmt::Display for DiffSummary {
@@ -39,6 +42,12 @@ impl fmt::Display for DiffSummary {
         writeln!(f, "{}", self.headline)?;
         for item in &self.items {
             writeln!(f, "- {}", item.description)?;
+        }
+        if !self.risk_flags.is_empty() {
+            writeln!(f, "Risk flags:")?;
+            for flag in &self.risk_flags {
+                writeln!(f, "! {}", flag.reason)?;
+            }
         }
         Ok(())
     }
@@ -121,6 +130,8 @@ pub fn summarize_tree_diff(diff: &TreeDiff) -> DiffSummary {
         format!("{total} {noun} changed: {}.", parts.join(", "))
     };
 
+    let risk_flags = detect_risk_flags(diff);
+
     DiffSummary {
         headline,
         added_files,
@@ -128,6 +139,7 @@ pub fn summarize_tree_diff(diff: &TreeDiff) -> DiffSummary {
         modified_files,
         renamed_files,
         items,
+        risk_flags,
     }
 }
 
