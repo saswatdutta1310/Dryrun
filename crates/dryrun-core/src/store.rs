@@ -73,10 +73,12 @@ impl Store {
         configure_pragmas(&conn, config.busy_timeout_ms)?;
         migrations::apply(&mut conn)?;
 
-        Ok(Self {
+        let mut store = Self {
             conn,
             data_dir: config.data_dir,
-        })
+        };
+        crate::journal::recover_interrupted_commits(&mut store)?;
+        Ok(store)
     }
 
     /// Opens the store at the default `~/.dryrun` location.

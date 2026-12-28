@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use dryrun_api::{Change, Error, ReadView, TxId};
+use dryrun_api::{Change, Error, ReadView, TxId, TxState};
 use serde::{Deserialize, Serialize};
 
 use crate::failpoint;
@@ -256,11 +256,196 @@ pub fn fsync_dir(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Recovers any interrupted commits on startup to either a fully old or fully new state.
+pub fn recover_interrupted_commits(store: &mut Store) -> Result<Vec<TxId>, Error> {
+    let mut stmt = store
+        .conn
+        .prepare(
+            "SELECT id, root, state FROM transactions
+             WHERE state IN ('COMMITTING', 'PREFLIGHT')",
+        )
+        .map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to query interrupted commits: {e}"),
+        })?;
+
+    let rows: Vec<(i64, String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to iterate interrupted commits: {e}"),
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to read interrupted commit row: {e}"),
+        })?;
+    drop(stmt);
+
+    let mut recovered = Vec::new();
+
+    for (raw_id, root_str, state_str) in rows {
+        let Ok(u64_id) = u64::try_from(raw_id) else {
+            continue;
+        };
+        let tx = TxId::new(u64_id);
+        let root = PathBuf::from(&root_str);
+        let stage_dir = tx_stage_dir(&root, tx);
+        let undo_dir = tx_undo_dir(&root, tx);
+        let journal_path = tx_journal_path(&root, tx);
+
+        if !journal_path.exists() {
+            if stage_dir.exists() {
+                let _ = fs::remove_dir_all(&stage_dir);
+            }
+            if state_str == "COMMITTING" {
+                store.transition(tx, TxState::RolledBack)?;
+                recovered.push(tx);
+            }
+            continue;
+        }
+
+        let mut journal = read_journal(&journal_path)?;
+        match journal.phase {
+            JournalPhase::Staged | JournalPhase::BackingUp => {
+                // Restore any originals already moved into undo_dir back to root.
+                restore_undo_to_root(&journal, &root, &undo_dir)?;
+                let _ = fs::remove_dir_all(&stage_dir);
+                let _ = fs::remove_dir_all(&undo_dir);
+                store.transition(tx, TxState::RolledBack)?;
+                recovered.push(tx);
+            }
+            JournalPhase::Applying => {
+                // Roll forward: finish moving any remaining staged files into root.
+                apply_remaining_staged(&journal, &root, &stage_dir)?;
+                let _ = fs::remove_dir_all(&stage_dir);
+                fsync_dir(&root)?;
+                journal.phase = JournalPhase::Committed;
+                write_journal_atomic(&journal_path, &journal)?;
+                store.transition(tx, TxState::Committed)?;
+                recovered.push(tx);
+            }
+            JournalPhase::Committed => {
+                let _ = fs::remove_dir_all(&stage_dir);
+                if state_str != "COMMITTED" {
+                    store.transition(tx, TxState::Committed)?;
+                    recovered.push(tx);
+                }
+            }
+        }
+    }
+
+    Ok(recovered)
+}
+
+fn restore_undo_to_root(journal: &TxJournal, root: &Path, undo_dir: &Path) -> Result<(), Error> {
+    for op in &journal.ops {
+        match op {
+            JournalOp::Write {
+                path,
+                existed_before: true,
+                undo_rel: Some(undo_rel),
+                ..
+            }
+            | JournalOp::Delete { path, undo_rel } => {
+                move_back_if_present(&undo_dir.join(undo_rel), &root.join(path))?;
+            }
+            JournalOp::Write { .. } => {}
+            JournalOp::Rename {
+                from,
+                to,
+                undo_from_rel,
+                to_existed_before,
+                undo_to_rel,
+                ..
+            } => {
+                move_back_if_present(&undo_dir.join(undo_from_rel), &root.join(from))?;
+                if *to_existed_before && let Some(u_to) = undo_to_rel {
+                    move_back_if_present(&undo_dir.join(u_to), &root.join(to))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn move_back_if_present(undo_file: &Path, target: &Path) -> Result<(), Error> {
+    if undo_file.exists() && !target.exists() {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to create restore dir `{}`: {e}", parent.display()),
+            })?;
+        }
+        fs::rename(undo_file, target).map_err(|e| Error::Engine {
+            path: None,
+            message: format!(
+                "failed to restore `{}` from undo `{}`: {e}",
+                target.display(),
+                undo_file.display()
+            ),
+        })?;
+        if let Some(parent) = target.parent() {
+            fsync_dir(parent)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_remaining_staged(journal: &TxJournal, root: &Path, stage_dir: &Path) -> Result<(), Error> {
+    for op in &journal.ops {
+        match op {
+            JournalOp::Write {
+                path, staged_rel, ..
+            }
+            | JournalOp::Rename {
+                to: path,
+                staged_rel,
+                ..
+            } => {
+                let src = stage_dir.join(staged_rel);
+                let dest = root.join(path);
+                if src.exists() {
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent).map_err(|e| Error::Engine {
+                            path: None,
+                            message: format!(
+                                "failed to create target dir `{}` during recovery: {e}",
+                                parent.display()
+                            ),
+                        })?;
+                    }
+                    fs::rename(&src, &dest).map_err(|e| Error::Engine {
+                        path: None,
+                        message: format!(
+                            "failed to apply staged `{}` during recovery: {e}",
+                            dest.display()
+                        ),
+                    })?;
+                    let f = File::open(&dest).map_err(|e| Error::Engine {
+                        path: None,
+                        message: format!("failed to open `{}` for fsync: {e}", dest.display()),
+                    })?;
+                    f.sync_all().map_err(|e| Error::Engine {
+                        path: None,
+                        message: format!("failed to fsync `{}`: {e}", dest.display()),
+                    })?;
+                    if let Some(parent) = dest.parent() {
+                        fsync_dir(parent)?;
+                    }
+                }
+            }
+            JournalOp::Delete { .. } => {}
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         JournalOp, JournalPhase, read_journal, stage_and_write_journal, tx_journal_path,
-        tx_stage_dir,
+        tx_stage_dir, tx_undo_dir,
     };
     use crate::store::{Store, StoreConfig};
     use dryrun_api::RelPath;
@@ -311,5 +496,130 @@ mod tests {
         let loaded = read_journal(&jpath).unwrap_or_else(|e| panic!("read journal: {e}"));
         assert_eq!(loaded, journal);
         assert!(matches!(loaded.ops[0], JournalOp::Write { .. }));
+    }
+
+    #[test]
+    fn recovers_backing_up_to_old_state_and_applying_to_new_state() {
+        use dryrun_api::TxState;
+
+        // Case 1: Interrupted during BackingUp -> recovers to fully old state.
+        {
+            let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+            let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+            std::fs::write(workspace.path().join("a.txt"), b"old-a")
+                .unwrap_or_else(|e| panic!("write a: {e}"));
+
+            let tx = {
+                let mut store = Store::open(StoreConfig::new(data_dir.path()))
+                    .unwrap_or_else(|e| panic!("open: {e}"));
+                let tx = store
+                    .begin_at(workspace.path())
+                    .unwrap_or_else(|e| panic!("begin: {e}"));
+                store
+                    .write(tx, &rel("a.txt"), b"new-a")
+                    .unwrap_or_else(|e| panic!("write a: {e}"));
+
+                let changes = store.changes(tx).unwrap_or_else(|e| panic!("changes: {e}"));
+                let (mut journal, jpath) =
+                    stage_and_write_journal(&store, tx, workspace.path(), &changes)
+                        .unwrap_or_else(|e| panic!("stage: {e}"));
+                store
+                    .transition(tx, TxState::Preflight)
+                    .unwrap_or_else(|e| panic!("preflight: {e}"));
+                store
+                    .transition(tx, TxState::Committing)
+                    .unwrap_or_else(|e| panic!("committing: {e}"));
+
+                journal.phase = JournalPhase::BackingUp;
+                super::write_journal_atomic(&jpath, &journal)
+                    .unwrap_or_else(|e| panic!("write journal: {e}"));
+
+                // Simulate partial backup: a.txt moved to undo_dir.
+                let undo_orig = tx_undo_dir(workspace.path(), tx).join("orig/a.txt");
+                std::fs::create_dir_all(
+                    undo_orig.parent().unwrap_or_else(|| panic!("undo parent")),
+                )
+                .unwrap_or_else(|e| panic!("mkdir undo: {e}"));
+                std::fs::rename(workspace.path().join("a.txt"), &undo_orig)
+                    .unwrap_or_else(|e| panic!("move to undo: {e}"));
+                tx
+            };
+
+            let store = Store::open(StoreConfig::new(data_dir.path()))
+                .unwrap_or_else(|e| panic!("reopen: {e}"));
+            assert_eq!(store.transaction_state(tx), Ok(TxState::RolledBack));
+            assert_eq!(
+                std::fs::read(workspace.path().join("a.txt"))
+                    .unwrap_or_else(|e| panic!("read a: {e}")),
+                b"old-a"
+            );
+        }
+
+        // Case 2: Interrupted during Applying -> rolls forward to fully new state.
+        {
+            let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+            let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+            std::fs::write(workspace.path().join("a.txt"), b"old-a")
+                .unwrap_or_else(|e| panic!("write a: {e}"));
+
+            let tx = {
+                let mut store = Store::open(StoreConfig::new(data_dir.path()))
+                    .unwrap_or_else(|e| panic!("open: {e}"));
+                let tx = store
+                    .begin_at(workspace.path())
+                    .unwrap_or_else(|e| panic!("begin: {e}"));
+                store
+                    .write(tx, &rel("a.txt"), b"new-a")
+                    .unwrap_or_else(|e| panic!("write a: {e}"));
+                store
+                    .write(tx, &rel("b.txt"), b"new-b")
+                    .unwrap_or_else(|e| panic!("write b: {e}"));
+
+                let changes = store.changes(tx).unwrap_or_else(|e| panic!("changes: {e}"));
+                let (mut journal, jpath) =
+                    stage_and_write_journal(&store, tx, workspace.path(), &changes)
+                        .unwrap_or_else(|e| panic!("stage: {e}"));
+                store
+                    .transition(tx, TxState::Preflight)
+                    .unwrap_or_else(|e| panic!("preflight: {e}"));
+                store
+                    .transition(tx, TxState::Committing)
+                    .unwrap_or_else(|e| panic!("committing: {e}"));
+
+                let undo_orig = tx_undo_dir(workspace.path(), tx).join("orig/a.txt");
+                std::fs::create_dir_all(
+                    undo_orig.parent().unwrap_or_else(|| panic!("undo parent")),
+                )
+                .unwrap_or_else(|e| panic!("mkdir undo: {e}"));
+                std::fs::rename(workspace.path().join("a.txt"), &undo_orig)
+                    .unwrap_or_else(|e| panic!("move to undo: {e}"));
+
+                journal.phase = JournalPhase::Applying;
+                super::write_journal_atomic(&jpath, &journal)
+                    .unwrap_or_else(|e| panic!("write journal: {e}"));
+
+                // Simulate crash after applying a.txt, before b.txt.
+                std::fs::rename(
+                    tx_stage_dir(workspace.path(), tx).join("a.txt"),
+                    workspace.path().join("a.txt"),
+                )
+                .unwrap_or_else(|e| panic!("apply a: {e}"));
+                tx
+            };
+
+            let store = Store::open(StoreConfig::new(data_dir.path()))
+                .unwrap_or_else(|e| panic!("reopen: {e}"));
+            assert_eq!(store.transaction_state(tx), Ok(TxState::Committed));
+            assert_eq!(
+                std::fs::read(workspace.path().join("a.txt"))
+                    .unwrap_or_else(|e| panic!("read a: {e}")),
+                b"new-a"
+            );
+            assert_eq!(
+                std::fs::read(workspace.path().join("b.txt"))
+                    .unwrap_or_else(|e| panic!("read b: {e}")),
+                b"new-b"
+            );
+        }
     }
 }
