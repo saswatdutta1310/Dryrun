@@ -1,0 +1,26 @@
+[package]
+name = "dryrun-mcp"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "dryrun-mcp"
+path = "src/main.rs"
+
+[dependencies]
+dryrun-api = { path = "../../crates/dryrun-api" }
+dryrun-core = { path = "../../crates/dryrun-core" }
+dryrun-diff = { path = "../../crates/dryrun-diff" }
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }
+
+[dev-dependencies]
+dryrun-testkit = { path = "../../crates/dryrun-testkit" }
+
+[lints]
+workspace = true
