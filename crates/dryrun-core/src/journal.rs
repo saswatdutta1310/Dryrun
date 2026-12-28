@@ -102,8 +102,9 @@ pub fn stage_and_write_journal(
         match change {
             Change::Added { path } => {
                 let bytes = store.read(tx, path, ReadView::Shadow)?;
+                let mode = store.effective_mode(tx, path)?;
                 let staged_file = stage_dir.join(path.as_str());
-                write_staged_file(&staged_file, &bytes)?;
+                write_staged_file(&staged_file, &bytes, mode)?;
                 ops.push(JournalOp::Write {
                     path: path.as_str().to_owned(),
                     staged_rel: path.as_str().to_owned(),
@@ -113,8 +114,9 @@ pub fn stage_and_write_journal(
             }
             Change::Modified { path } => {
                 let bytes = store.read(tx, path, ReadView::Shadow)?;
+                let mode = store.effective_mode(tx, path)?;
                 let staged_file = stage_dir.join(path.as_str());
-                write_staged_file(&staged_file, &bytes)?;
+                write_staged_file(&staged_file, &bytes, mode)?;
                 ops.push(JournalOp::Write {
                     path: path.as_str().to_owned(),
                     staged_rel: path.as_str().to_owned(),
@@ -130,8 +132,12 @@ pub fn stage_and_write_journal(
             }
             Change::Renamed { from, to } => {
                 let bytes = store.read(tx, to, ReadView::Shadow)?;
+                let mode = match store.effective_mode(tx, to)? {
+                    Some(m) => Some(m),
+                    None => store.effective_mode(tx, from)?,
+                };
                 let staged_file = stage_dir.join(to.as_str());
-                write_staged_file(&staged_file, &bytes)?;
+                write_staged_file(&staged_file, &bytes, mode)?;
                 let to_existed = root.join(to.as_str()).exists();
                 let undo_to_rel = to_existed.then(|| format!("orig/{}", to.as_str()));
                 ops.push(JournalOp::Rename {
@@ -212,7 +218,7 @@ pub fn read_journal(path: &Path) -> Result<TxJournal, Error> {
     })
 }
 
-fn write_staged_file(dest: &Path, bytes: &[u8]) -> Result<(), Error> {
+fn write_staged_file(dest: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), Error> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| Error::Engine {
             path: None,
@@ -227,6 +233,22 @@ fn write_staged_file(dest: &Path, bytes: &[u8]) -> Result<(), Error> {
         path: None,
         message: format!("failed to write staged file `{}`: {e}", dest.display()),
     })?;
+
+    #[cfg(unix)]
+    if let Some(raw_mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(raw_mode))
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!(
+                    "failed to set permissions on staged file `{}`: {e}",
+                    dest.display()
+                ),
+            })?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
     file.sync_all().map_err(|e| Error::Engine {
         path: None,
         message: format!("failed to fsync staged file `{}`: {e}", dest.display()),

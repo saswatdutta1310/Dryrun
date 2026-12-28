@@ -62,6 +62,16 @@ impl Store {
 
     /// Writes `contents` to `path` in the shadow workspace, appending a checkpoint.
     pub fn write(&mut self, tx: TxId, path: &RelPath, contents: &[u8]) -> Result<(), Error> {
+        self.write_with_mode(tx, path, contents, None)
+    }
+
+    pub(crate) fn write_with_mode(
+        &mut self,
+        tx: TxId,
+        path: &RelPath,
+        contents: &[u8],
+        mode: Option<u32>,
+    ) -> Result<(), Error> {
         self.ensure_writable_state(tx)?;
         let root = self.tx_root(tx)?;
         let jail = RootJail::new(&root)?;
@@ -73,6 +83,7 @@ impl Store {
         let new_hash = blobs.put_bytes(contents)?;
         let now = unix_timestamp_secs()?;
         let raw_tx = raw_tx_id(tx)?;
+        let mode_i64 = mode.map(i64::from);
 
         let db_tx = self.conn.transaction().map_err(|e| Error::Engine {
             path: Some(path.clone()),
@@ -83,8 +94,15 @@ impl Store {
         db_tx
             .execute(
                 "INSERT INTO overlay (tx_id, checkpoint_id, rel_path, blob_hash, content, mode, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5)",
-                params![raw_tx, cp_id, path.as_str(), new_hash.as_bytes().as_slice(), now],
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)",
+                params![
+                    raw_tx,
+                    cp_id,
+                    path.as_str(),
+                    new_hash.as_bytes().as_slice(),
+                    mode_i64,
+                    now
+                ],
             )
             .map_err(|e| Error::Engine {
                 path: Some(path.clone()),
@@ -732,12 +750,13 @@ impl Store {
                             kind,
                         });
                     }
-                    let orig_bytes =
-                        fs::read(undo_dir.join(undo_rel)).map_err(|e| Error::Engine {
-                            path: Some(rel.clone()),
-                            message: format!("failed to read saved original for `{rel}`: {e}"),
-                        })?;
-                    self.write(undo_tx, &rel, &orig_bytes)?;
+                    let orig_path = undo_dir.join(undo_rel);
+                    let orig_mode = read_file_mode(&orig_path);
+                    let orig_bytes = fs::read(&orig_path).map_err(|e| Error::Engine {
+                        path: Some(rel.clone()),
+                        message: format!("failed to read saved original for `{rel}`: {e}"),
+                    })?;
+                    self.write_with_mode(undo_tx, &rel, &orig_bytes, orig_mode)?;
                 }
                 JournalOp::Delete { path, undo_rel } => {
                     let rel = RelPath::new(path.clone())?;
@@ -747,12 +766,13 @@ impl Store {
                             kind: ConflictKind::AddedOnBoth,
                         });
                     }
-                    let orig_bytes =
-                        fs::read(undo_dir.join(undo_rel)).map_err(|e| Error::Engine {
-                            path: Some(rel.clone()),
-                            message: format!("failed to read saved original for `{rel}`: {e}"),
-                        })?;
-                    self.write(undo_tx, &rel, &orig_bytes)?;
+                    let orig_path = undo_dir.join(undo_rel);
+                    let orig_mode = read_file_mode(&orig_path);
+                    let orig_bytes = fs::read(&orig_path).map_err(|e| Error::Engine {
+                        path: Some(rel.clone()),
+                        message: format!("failed to read saved original for `{rel}`: {e}"),
+                    })?;
+                    self.write_with_mode(undo_tx, &rel, &orig_bytes, orig_mode)?;
                 }
                 JournalOp::Write { .. } => {}
                 JournalOp::Rename {
@@ -779,11 +799,13 @@ impl Store {
                     }
                     self.rename(undo_tx, &to_rel, &from_rel)?;
                     if *to_existed_before && let Some(u_to) = undo_to_rel {
-                        let orig_to = fs::read(undo_dir.join(u_to)).map_err(|e| Error::Engine {
+                        let orig_to_path = undo_dir.join(u_to);
+                        let orig_to_mode = read_file_mode(&orig_to_path);
+                        let orig_to = fs::read(&orig_to_path).map_err(|e| Error::Engine {
                             path: Some(to_rel.clone()),
                             message: format!("failed to read saved original for `{to_rel}`: {e}"),
                         })?;
-                        self.write(undo_tx, &to_rel, &orig_to)?;
+                        self.write_with_mode(undo_tx, &to_rel, &orig_to, orig_to_mode)?;
                     }
                 }
             }
@@ -914,6 +936,46 @@ impl Store {
             });
         }
         Ok(records)
+    }
+
+    pub(crate) fn effective_mode(&self, tx: TxId, path: &RelPath) -> Result<Option<u32>, Error> {
+        let raw_tx = raw_tx_id(tx)?;
+        let head = self.head_checkpoint_raw(tx)?;
+        let ancestors = ancestor_checkpoints(&self.conn, head)?;
+
+        for cp_id in ancestors {
+            let overlay_mode: Option<Option<i64>> = self
+                .conn
+                .query_row(
+                    "SELECT mode FROM overlay WHERE tx_id = ?1 AND checkpoint_id = ?2 AND rel_path = ?3",
+                    params![raw_tx, cp_id, path.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| Error::Engine {
+                    path: Some(path.clone()),
+                    message: format!("failed to query overlay mode for `{path}`: {e}"),
+                })?;
+
+            if let Some(Some(mode)) = overlay_mode {
+                return Ok(u32::try_from(mode).ok());
+            }
+        }
+
+        let manifest_mode: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT mode FROM manifest WHERE tx_id = ?1 AND rel_path = ?2",
+                params![raw_tx, path.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| Error::Engine {
+                path: Some(path.clone()),
+                message: format!("failed to query manifest mode for `{path}`: {e}"),
+            })?;
+
+        Ok(manifest_mode.flatten().and_then(|m| u32::try_from(m).ok()))
     }
 
     pub(crate) fn tx_root(&self, tx: TxId) -> Result<PathBuf, Error> {
@@ -1575,6 +1637,19 @@ fn check_post_commit_file(
                 disk_path.display()
             ),
         }),
+    }
+}
+
+fn read_file_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).ok().map(|m| m.permissions().mode())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -2607,5 +2682,74 @@ mod tests {
         assert_eq!(history[0].state, TxState::Committed);
         assert_eq!(history[1].id, undo_tx);
         assert_eq!(history[1].state, TxState::RolledBack);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_and_undo_preserve_private_and_executable_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        let exec_path = workspace.path().join("run.sh");
+        let priv_path = workspace.path().join("secret.txt");
+
+        std::fs::write(&exec_path, b"#!/bin/sh\necho old\n")
+            .unwrap_or_else(|e| panic!("write exec: {e}"));
+        std::fs::set_permissions(&exec_path, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("chmod exec: {e}"));
+
+        std::fs::write(&priv_path, b"old-secret").unwrap_or_else(|e| panic!("write priv: {e}"));
+        std::fs::set_permissions(&priv_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap_or_else(|e| panic!("chmod priv: {e}"));
+
+        let mut store =
+            Store::open(StoreConfig::new(data_dir.path())).unwrap_or_else(|e| panic!("open: {e}"));
+        let tx = store
+            .begin_at(workspace.path())
+            .unwrap_or_else(|e| panic!("begin: {e}"));
+
+        store
+            .write(tx, &rel("run.sh"), b"#!/bin/sh\necho new\n")
+            .unwrap_or_else(|e| panic!("write exec shadow: {e}"));
+        store
+            .write(tx, &rel("secret.txt"), b"new-secret")
+            .unwrap_or_else(|e| panic!("write priv shadow: {e}"));
+
+        store
+            .commit(tx, &Selection::All)
+            .unwrap_or_else(|e| panic!("commit: {e}"));
+
+        let exec_mode_after_commit = std::fs::metadata(&exec_path)
+            .unwrap_or_else(|e| panic!("stat exec: {e}"))
+            .permissions()
+            .mode()
+            & 0o777;
+        let priv_mode_after_commit = std::fs::metadata(&priv_path)
+            .unwrap_or_else(|e| panic!("stat priv: {e}"))
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(exec_mode_after_commit, 0o755);
+        assert_eq!(priv_mode_after_commit, 0o600);
+
+        // Now undo and verify permissions are still preserved.
+        let undo_tx = store.undo(tx).unwrap_or_else(|e| panic!("undo: {e}"));
+        store
+            .commit(undo_tx, &Selection::All)
+            .unwrap_or_else(|e| panic!("commit undo: {e}"));
+
+        let exec_mode_after_undo = std::fs::metadata(&exec_path)
+            .unwrap_or_else(|e| panic!("stat exec undo: {e}"))
+            .permissions()
+            .mode()
+            & 0o777;
+        let priv_mode_after_undo = std::fs::metadata(&priv_path)
+            .unwrap_or_else(|e| panic!("stat priv undo: {e}"))
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(exec_mode_after_undo, 0o755);
+        assert_eq!(priv_mode_after_undo, 0o600);
     }
 }
