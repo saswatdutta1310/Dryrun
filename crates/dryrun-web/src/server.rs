@@ -4,6 +4,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Router;
 use axum::extract::{Query, Request, State};
@@ -37,6 +38,7 @@ pub struct WebState {
     pub task_state: Arc<Mutex<TaskProgressState>>,
     pub cancel_handle: Arc<Mutex<Option<CancelHandle>>>,
     pub provider_override: Option<Arc<dyn LlmProvider + Send + Sync>>,
+    query_token_used: AtomicBool,
 }
 
 impl WebState {
@@ -51,6 +53,7 @@ impl WebState {
             task_state: Arc::new(Mutex::new(TaskProgressState::default())),
             cancel_handle: Arc::new(Mutex::new(None)),
             provider_override: None,
+            query_token_used: AtomicBool::new(false),
         }
     }
 }
@@ -112,8 +115,10 @@ pub fn serve_local_web(
         let state = Arc::new(WebState::new(token, bound_port, root, engine));
         let app = build_router(state);
 
-        // Never log the session token; only print the host and port.
-        println!("Dryrun web interface listening on http://127.0.0.1:{bound_port} (press Ctrl+C to stop).");
+        // Never log the session token; only print the one-time link to the terminal when --no-open is used.
+        for line in startup_messages(bound_port, &browser_url, should_open_browser) {
+            println!("{line}");
+        }
 
         if should_open_browser {
             let _ = open_browser(&browser_url);
@@ -123,6 +128,22 @@ pub fn serve_local_web(
             .await
             .map_err(|e| format!("web server error: {e}"))
     })
+}
+
+/// Builds terminal-only startup lines, including the one-time link when `--no-open` is set.
+#[must_use]
+pub fn startup_messages(
+    bound_port: u16,
+    browser_url: &str,
+    should_open_browser: bool,
+) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Dryrun web interface listening on http://127.0.0.1:{bound_port} (press Ctrl+C to stop)."
+    )];
+    if !should_open_browser {
+        lines.push(format!("One-time browser link: {browser_url}"));
+    }
+    lines
 }
 
 /// Opens `url` in the user's default browser without printing the URL or token.
@@ -168,11 +189,17 @@ async fn security_middleware(
     let header_ok = extract_header_token(req.headers())
         .is_some_and(|candidate| state.token.matches(&candidate));
 
-    let query_token_ok = if is_root {
-        req.uri()
+    let query_token_ok = if !header_ok && is_root {
+        let candidate_ok = req
+            .uri()
             .query()
             .and_then(extract_query_token)
-            .is_some_and(|t| state.token.matches(&t))
+            .is_some_and(|t| state.token.matches(&t));
+        candidate_ok
+            && state
+                .query_token_used
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
     } else {
         false
     };
@@ -392,6 +419,44 @@ mod tests {
             .unwrap_or("");
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("SameSite=Strict"));
+
+        // Second request with the same query token (without cookie) is rejected.
+        let second_req = Request::builder()
+            .uri("/?token=test-secret-token-123456")
+            .header(header::HOST, "127.0.0.1:43210")
+            .body(Body::empty())
+            .unwrap_or_else(|e| panic!("build req: {e}"));
+        let second_resp = app
+            .clone()
+            .oneshot(second_req)
+            .await
+            .unwrap_or_else(|e| panic!("oneshot: {e}"));
+        assert_eq!(second_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Subsequent requests carrying the session cookie remain authenticated.
+        let cookie_req = Request::builder()
+            .uri("/api/health")
+            .header(header::HOST, "127.0.0.1:43210")
+            .header(header::COOKIE, "dryrun_token=test-secret-token-123456")
+            .body(Body::empty())
+            .unwrap_or_else(|e| panic!("build req: {e}"));
+        let cookie_resp = app
+            .oneshot(cookie_req)
+            .await
+            .unwrap_or_else(|e| panic!("oneshot: {e}"));
+        assert_eq!(cookie_resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn startup_messages_prints_one_time_link_only_for_no_open() {
+        let url = "http://127.0.0.1:43210/?token=secret-token";
+        let open_lines = super::startup_messages(43210, url, true);
+        assert_eq!(open_lines.len(), 1);
+        assert!(!open_lines[0].contains("secret-token"));
+
+        let no_open_lines = super::startup_messages(43210, url, false);
+        assert_eq!(no_open_lines.len(), 2);
+        assert!(no_open_lines[1].contains(url));
     }
 
     #[tokio::test(flavor = "current_thread")]
