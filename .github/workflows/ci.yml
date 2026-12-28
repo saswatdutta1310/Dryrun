@@ -38,7 +38,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: Run crash recovery tests
-        run: cargo test -p dryrun-core --features failpoints
+        run: cargo test -p dryrun-core --features failpoints --no-fail-fast
