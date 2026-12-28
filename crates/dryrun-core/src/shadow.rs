@@ -14,8 +14,8 @@ use crate::blob::{BlobHash, BlobStore};
 use crate::failpoint;
 use crate::jail::RootJail;
 use crate::journal::{
-    JournalOp, JournalPhase, fsync_dir, read_journal, stage_and_write_journal, tx_journal_path,
-    tx_undo_dir, write_journal_atomic,
+    JournalOp, JournalPhase, fsync_dir, read_journal, stage_and_write_journal, sync_file_writable,
+    tx_journal_path, tx_undo_dir, write_journal_atomic,
 };
 use crate::lock::{LockGuard, acquire_locks};
 use crate::manifest::{EntryKind, SAMPLED_HASH_THRESHOLD_BYTES, hash_open_file};
@@ -1546,14 +1546,7 @@ fn apply_staged_file(
         path: Some(rel.clone()),
         message: format!("failed to move staged file `{rel}` into place: {e}"),
     })?;
-    let file = fs::File::open(dest).map_err(|e| Error::Engine {
-        path: Some(rel.clone()),
-        message: format!("failed to open committed file `{rel}` for fsync: {e}"),
-    })?;
-    file.sync_all().map_err(|e| Error::Engine {
-        path: Some(rel.clone()),
-        message: format!("failed to fsync committed file `{rel}`: {e}"),
-    })?;
+    sync_file_writable(dest, Some(rel))?;
     if let Some(parent) = dest.parent() {
         fsync_dir(parent)?;
     }

@@ -1,8 +1,8 @@
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use dryrun_api::{Change, Error, ReadView, TxId, TxState};
+use dryrun_api::{Change, Error, ReadView, RelPath, TxId, TxState};
 use serde::{Deserialize, Serialize};
 
 use crate::failpoint;
@@ -422,14 +422,7 @@ fn apply_remaining_staged(journal: &TxJournal, root: &Path, stage_dir: &Path) ->
                             dest.display()
                         ),
                     })?;
-                    let f = File::open(&dest).map_err(|e| Error::Engine {
-                        path: None,
-                        message: format!("failed to open `{}` for fsync: {e}", dest.display()),
-                    })?;
-                    f.sync_all().map_err(|e| Error::Engine {
-                        path: None,
-                        message: format!("failed to fsync `{}`: {e}", dest.display()),
-                    })?;
+                    sync_file_writable(&dest, None)?;
                     if let Some(parent) = dest.parent() {
                         fsync_dir(parent)?;
                     }
@@ -439,6 +432,75 @@ fn apply_remaining_staged(journal: &TxJournal, root: &Path, stage_dir: &Path) ->
         }
     }
     Ok(())
+}
+
+/// Opens `path` with write access so `sync_all` succeeds on Windows as well as Unix,
+/// temporarily clearing and restoring the read-only attribute if needed.
+pub(crate) fn sync_file_writable(path: &Path, rel: Option<&RelPath>) -> Result<(), Error> {
+    let open_writable = || OpenOptions::new().write(true).open(path);
+    match open_writable() {
+        Ok(file) => file.sync_all().map_err(|e| Error::Engine {
+            path: rel.cloned(),
+            message: format!("failed to fsync `{}`: {e}", path.display()),
+        }),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            let meta = fs::metadata(path).map_err(|e| Error::Engine {
+                path: rel.cloned(),
+                message: format!("failed to inspect permissions on `{}`: {e}", path.display()),
+            })?;
+            let orig_perms = meta.permissions();
+            if !orig_perms.readonly() {
+                return Err(Error::Engine {
+                    path: rel.cloned(),
+                    message: format!("failed to open `{}` for fsync: {err}", path.display()),
+                });
+            }
+            let mut writable_perms = orig_perms.clone();
+            make_owner_writable(&mut writable_perms);
+            fs::set_permissions(path, writable_perms).map_err(|e| Error::Engine {
+                path: rel.cloned(),
+                message: format!(
+                    "failed to clear read-only flag on `{}` for fsync: {e}",
+                    path.display()
+                ),
+            })?;
+
+            let sync_result = (|| -> std::io::Result<()> {
+                let file = open_writable()?;
+                file.sync_all()?;
+                Ok(())
+            })();
+
+            let restore_result = fs::set_permissions(path, orig_perms);
+            sync_result.map_err(|e| Error::Engine {
+                path: rel.cloned(),
+                message: format!("failed to fsync `{}`: {e}", path.display()),
+            })?;
+            restore_result.map_err(|e| Error::Engine {
+                path: rel.cloned(),
+                message: format!(
+                    "failed to restore read-only flag on `{}` after fsync: {e}",
+                    path.display()
+                ),
+            })?;
+            Ok(())
+        }
+        Err(err) => Err(Error::Engine {
+            path: rel.cloned(),
+            message: format!("failed to open `{}` for fsync: {err}", path.display()),
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn make_owner_writable(perms: &mut fs::Permissions) {
+    use std::os::unix::fs::PermissionsExt;
+    perms.set_mode(perms.mode() | 0o200);
+}
+
+#[cfg(not(unix))]
+fn make_owner_writable(perms: &mut fs::Permissions) {
+    perms.set_readonly(false);
 }
 
 #[cfg(test)]
@@ -621,5 +683,29 @@ mod tests {
                 b"new-b"
             );
         }
+    }
+
+    #[test]
+    fn sync_file_writable_handles_read_only_files_and_preserves_permissions() {
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let path = dir.path().join("readonly.txt");
+        std::fs::write(&path, b"immutable").unwrap_or_else(|e| panic!("write: {e}"));
+
+        let mut perms = std::fs::metadata(&path)
+            .unwrap_or_else(|e| panic!("metadata: {e}"))
+            .permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap_or_else(|e| panic!("set_permissions: {e}"));
+
+        super::sync_file_writable(&path, None).unwrap_or_else(|e| panic!("sync: {e}"));
+
+        let after_perms = std::fs::metadata(&path)
+            .unwrap_or_else(|e| panic!("metadata after: {e}"))
+            .permissions();
+        assert!(after_perms.readonly());
+        assert_eq!(
+            std::fs::read(&path).unwrap_or_else(|e| panic!("read: {e}")),
+            b"immutable"
+        );
     }
 }
