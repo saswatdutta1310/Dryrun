@@ -10,6 +10,7 @@ repository.workspace = true
 dirs = "6"
 dryrun-api = { path = "../dryrun-api" }
 rusqlite = { version = "0.44", features = ["bundled"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
 tempfile = "3"

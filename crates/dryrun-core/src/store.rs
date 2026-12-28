@@ -1,10 +1,13 @@
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dryrun_api::{Error, TxId, TxState};
+use dryrun_api::{Error, RelPath, TxId, TxState};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::event::{EVENT_KIND_STATE_TRANSITION, TxEvent};
+use crate::manifest::{
+    EntryKind, ManifestEntry, SAMPLED_HASH_THRESHOLD_BYTES, scan_directory_with_threshold,
+};
 use crate::migrations;
 use crate::state::validate_transition;
 
@@ -354,6 +357,166 @@ impl Store {
         Ok(events)
     }
 
+    /// Scans `root` and persists its entries into the `manifest` table for `tx`.
+    pub fn scan_manifest(&mut self, tx: TxId, root: &Path) -> Result<Vec<ManifestEntry>, Error> {
+        self.scan_manifest_with_threshold(tx, root, SAMPLED_HASH_THRESHOLD_BYTES)
+    }
+
+    /// Scans `root` with a custom sampling threshold and persists entries into `manifest` for `tx`.
+    pub fn scan_manifest_with_threshold(
+        &mut self,
+        tx: TxId,
+        root: &Path,
+        sampled_threshold: u64,
+    ) -> Result<Vec<ManifestEntry>, Error> {
+        self.transaction_state(tx)?;
+        let raw_tx = i64::try_from(tx.as_u64()).map_err(|_| Error::TxNotFound(tx))?;
+        let entries = scan_directory_with_threshold(root, sampled_threshold)?;
+
+        let db_tx = self.conn.transaction().map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to begin manifest transaction for {tx}: {e}"),
+        })?;
+
+        db_tx
+            .execute("DELETE FROM manifest WHERE tx_id = ?1", [raw_tx])
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to clear manifest for {tx}: {e}"),
+            })?;
+
+        {
+            let mut stmt = db_tx
+                .prepare(
+                    "INSERT INTO manifest (tx_id, rel_path, entry_kind, size, mtime_ns, mode, xxh3_128, is_sampled)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .map_err(|e| Error::Engine {
+                    path: None,
+                    message: format!("failed to prepare manifest insert for {tx}: {e}"),
+                })?;
+
+            for entry in &entries {
+                let size_i64 = i64::try_from(entry.size).map_err(|_| Error::Engine {
+                    path: Some(entry.rel_path.clone()),
+                    message: format!("file size overflow for `{}`", entry.rel_path),
+                })?;
+                let mode_i64 = entry.mode.map(i64::from);
+                let hash_slice = entry.xxh3_128.as_ref().map(|h| h.as_slice());
+                let is_sampled_i64: i64 = i64::from(entry.is_sampled);
+
+                stmt.execute(params![
+                    raw_tx,
+                    entry.rel_path.as_str(),
+                    entry.entry_kind.as_str(),
+                    size_i64,
+                    entry.mtime_ns,
+                    mode_i64,
+                    hash_slice,
+                    is_sampled_i64,
+                ])
+                .map_err(|e| Error::Engine {
+                    path: Some(entry.rel_path.clone()),
+                    message: format!("failed to insert manifest entry `{}`: {e}", entry.rel_path),
+                })?;
+            }
+        }
+
+        db_tx.commit().map_err(|e| Error::Engine {
+            path: None,
+            message: format!("failed to commit manifest for {tx}: {e}"),
+        })?;
+
+        Ok(entries)
+    }
+
+    /// Returns all manifest entries recorded for `tx`, ordered by `rel_path`.
+    pub fn manifest(&self, tx: TxId) -> Result<Vec<ManifestEntry>, Error> {
+        self.transaction_state(tx)?;
+        let raw_tx = i64::try_from(tx.as_u64()).map_err(|_| Error::TxNotFound(tx))?;
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT rel_path, entry_kind, size, mtime_ns, mode, xxh3_128, is_sampled
+                 FROM manifest
+                 WHERE tx_id = ?1
+                 ORDER BY rel_path ASC",
+            )
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to prepare manifest query for {tx}: {e}"),
+            })?;
+
+        let rows = stmt
+            .query_map([raw_tx], |row| {
+                let rel_raw: String = row.get(0)?;
+                let kind_raw: String = row.get(1)?;
+                let size_i64: i64 = row.get(2)?;
+                let mtime_ns: i64 = row.get(3)?;
+                let mode_i64: Option<i64> = row.get(4)?;
+                let hash_blob: Option<Vec<u8>> = row.get(5)?;
+                let is_sampled_i64: i64 = row.get(6)?;
+                Ok((
+                    rel_raw,
+                    kind_raw,
+                    size_i64,
+                    mtime_ns,
+                    mode_i64,
+                    hash_blob,
+                    is_sampled_i64,
+                ))
+            })
+            .map_err(|e| Error::Engine {
+                path: None,
+                message: format!("failed to query manifest for {tx}: {e}"),
+            })?;
+
+        let mut entries = Vec::new();
+        for row_result in rows {
+            let (rel_raw, kind_raw, size_i64, mtime_ns, mode_i64, hash_blob, is_sampled_i64) =
+                row_result.map_err(|e| Error::Engine {
+                    path: None,
+                    message: format!("failed to read manifest row for {tx}: {e}"),
+                })?;
+
+            let rel_path = RelPath::new(rel_raw)?;
+            let entry_kind = EntryKind::parse(&kind_raw)?;
+            let size = u64::try_from(size_i64).map_err(|_| Error::Engine {
+                path: Some(rel_path.clone()),
+                message: format!("negative size in manifest for `{rel_path}`"),
+            })?;
+            let mode = mode_i64
+                .map(|m| {
+                    u32::try_from(m).map_err(|_| Error::Engine {
+                        path: Some(rel_path.clone()),
+                        message: format!("invalid mode in manifest for `{rel_path}`"),
+                    })
+                })
+                .transpose()?;
+            let xxh3_128 = hash_blob
+                .map(|bytes| {
+                    <[u8; 16]>::try_from(bytes.as_slice()).map_err(|_| Error::Engine {
+                        path: Some(rel_path.clone()),
+                        message: format!("invalid XXH3-128 length in manifest for `{rel_path}`"),
+                    })
+                })
+                .transpose()?;
+
+            entries.push(ManifestEntry {
+                rel_path,
+                entry_kind,
+                size,
+                mtime_ns,
+                mode,
+                xxh3_128,
+                is_sampled: is_sampled_i64 != 0,
+            });
+        }
+
+        Ok(entries)
+    }
+
     #[cfg(test)]
     pub(crate) fn connection(&self) -> &Connection {
         &self.conn
@@ -542,7 +705,7 @@ mod tests {
             .connection()
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap_or_else(|e| panic!("count migrations: {e}"));
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
     }
 
     #[test]
@@ -738,5 +901,33 @@ mod tests {
                 assert_eq!(events[idx].detail.as_deref(), Some("cp-1"));
             }
         }
+    }
+
+    #[test]
+    fn persists_scanned_manifest_entries_in_sqlite() {
+        let (_dir, mut store) = test_store();
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        std::fs::write(workspace.path().join("hello.txt"), b"hello world")
+            .unwrap_or_else(|e| panic!("write hello: {e}"));
+        std::fs::write(workspace.path().join("huge.bin"), vec![b'x'; 1024])
+            .unwrap_or_else(|e| panic!("write huge: {e}"));
+
+        let tx = store
+            .create_transaction(workspace.path())
+            .unwrap_or_else(|e| panic!("create tx: {e}"));
+
+        let scanned = store
+            .scan_manifest_with_threshold(tx, workspace.path(), 512)
+            .unwrap_or_else(|e| panic!("scan manifest: {e}"));
+        let stored = store
+            .manifest(tx)
+            .unwrap_or_else(|e| panic!("read manifest: {e}"));
+
+        assert_eq!(stored, scanned);
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].rel_path.as_str(), "hello.txt");
+        assert!(!stored[0].is_sampled);
+        assert_eq!(stored[1].rel_path.as_str(), "huge.bin");
+        assert!(stored[1].is_sampled);
     }
 }

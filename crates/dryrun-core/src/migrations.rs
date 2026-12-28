@@ -6,9 +6,10 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: r#"
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: r#"
 CREATE TABLE IF NOT EXISTS transactions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     root TEXT NOT NULL,
@@ -76,7 +77,15 @@ CREATE TABLE IF NOT EXISTS whiteouts (
     UNIQUE(tx_id, checkpoint_id, rel_path)
 );
 "#,
-}];
+    },
+    Migration {
+        version: 2,
+        sql: r#"
+ALTER TABLE manifest ADD COLUMN xxh3_128 BLOB;
+ALTER TABLE manifest ADD COLUMN is_sampled INTEGER NOT NULL DEFAULT 0;
+"#,
+    },
+];
 
 pub(crate) fn apply(conn: &mut Connection) -> Result<(), Error> {
     conn.execute_batch(
