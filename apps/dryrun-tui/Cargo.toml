@@ -17,6 +17,7 @@ dryrun-api = { path = "../../crates/dryrun-api" }
 dryrun-core = { path = "../../crates/dryrun-core" }
 dryrun-diff = { path = "../../crates/dryrun-diff" }
 dryrun-llm = { path = "../../crates/dryrun-llm" }
+dryrun-web = { path = "../../crates/dryrun-web" }
 ratatui = "0.29"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 

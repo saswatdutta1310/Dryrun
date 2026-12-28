@@ -5,4 +5,6 @@ pub mod llm;
 pub mod render;
 pub mod tui;
 
-pub use cli::{CliError, OutputConfig, parse_run_args, run_one_shot_task, run_with_io};
+pub use cli::{
+    CliError, OutputConfig, parse_run_args, parse_web_args, run_one_shot_task, run_with_io,
+};

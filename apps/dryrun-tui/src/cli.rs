@@ -551,13 +551,66 @@ pub fn run_one_shot_task(
     Ok(())
 }
 
+/// Parsed arguments for `dryrun web`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebArgs {
+    pub port: u16,
+    pub open_browser: bool,
+}
+
+/// Parses `dryrun web` arguments, returning `Ok(None)` if the command is not `web`.
+pub fn parse_web_args(args: &[String]) -> Result<Option<WebArgs>, CliError> {
+    let mut port: u16 = 0;
+    let mut open_browser = true;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--no-open" => open_browser = false,
+            "--port" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| {
+                    CliError::new(
+                        "Missing port number after '--port'.",
+                        "Pass a port number like '--port 8080'.",
+                    )
+                })?;
+                port = raw.parse::<u16>().map_err(|_| {
+                    CliError::new(
+                        format!("Invalid port '{raw}'."),
+                        "Pass a valid TCP port number between 0 and 65535.",
+                    )
+                })?;
+            }
+            "--json" | "--no-color" => {}
+            other if other.starts_with('-') => {
+                if positional.first().map(String::as_str) == Some("web") {
+                    return Err(CliError::new(
+                        format!("Unknown flag '{other}' for 'web'."),
+                        "Run 'dryrun --help' to see supported flags.",
+                    ));
+                }
+            }
+            other => positional.push(other.to_owned()),
+        }
+        i += 1;
+    }
+
+    if positional.first().map(String::as_str) != Some("web") {
+        return Ok(None);
+    }
+
+    Ok(Some(WebArgs { port, open_browser }))
+}
+
 /// Writes CLI help text to `output`.
 pub fn write_help(output: &mut dyn Write) -> std::io::Result<()> {
     writeln!(
         output,
         "dryrun — shadow workspace transaction CLI\n\
-         Commands: run \"<task>\", begin, status, write, rm, mv, preview, commit, resolve, rollback, undo, history\n\
-         Flags: --root <dir>, --data-dir <dir>, --model <name>, --tx <id>, --only <path>, --exclude <path>, --yes, --json, --no-color, --help, --version"
+         Commands: run \"<task>\", web, begin, status, write, rm, mv, preview, commit, resolve, rollback, undo, history\n\
+         Flags: --root <dir>, --data-dir <dir>, --model <name>, --port <n>, --no-open, --tx <id>, --only <path>, --exclude <path>, --yes, --json, --no-color, --help, --version"
     )
 }
 
@@ -805,5 +858,36 @@ mod tests {
 
         let _ = fs::remove_dir_all(root.parent().unwrap_or(&root));
         Ok(())
+    }
+
+    #[test]
+    fn parse_web_args_validates_port_and_flags() {
+        let none = vec!["status".to_owned()];
+        assert_eq!(
+            parse_web_args(&none).unwrap_or_else(|e| panic!("unexpected err: {e:?}")),
+            None
+        );
+
+        let defaults = vec!["web".to_owned()];
+        let parsed = parse_web_args(&defaults)
+            .unwrap_or_else(|e| panic!("unexpected err: {e:?}"))
+            .unwrap_or_else(|| panic!("expected Some(WebArgs)"));
+        assert_eq!(parsed.port, 0);
+        assert!(parsed.open_browser);
+
+        let custom = vec![
+            "web".to_owned(),
+            "--port".to_owned(),
+            "8123".to_owned(),
+            "--no-open".to_owned(),
+        ];
+        let parsed = parse_web_args(&custom)
+            .unwrap_or_else(|e| panic!("unexpected err: {e:?}"))
+            .unwrap_or_else(|| panic!("expected Some(WebArgs)"));
+        assert_eq!(parsed.port, 8123);
+        assert!(!parsed.open_browser);
+
+        let bad_port = vec!["web".to_owned(), "--port".to_owned(), "abc".to_owned()];
+        assert!(parse_web_args(&bad_port).is_err());
     }
 }

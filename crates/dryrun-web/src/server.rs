@@ -93,6 +93,38 @@ pub async fn bind_local(port: u16) -> Result<(TcpListener, SocketAddr, SessionTo
     Ok((listener, local_addr, token))
 }
 
+/// Starts the localhost-only authenticated web server for `root` and `engine`.
+pub fn serve_local_web(
+    root: PathBuf,
+    engine: WorkspaceEngine,
+    port: u16,
+    should_open_browser: bool,
+) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to initialize async runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let (listener, addr, token) = bind_local(port).await?;
+        let bound_port = addr.port();
+        let browser_url = format!("http://127.0.0.1:{bound_port}/?token={}", token.expose());
+        let state = Arc::new(WebState::new(token, bound_port, root, engine));
+        let app = build_router(state);
+
+        // Never log the session token; only print the host and port.
+        println!("Dryrun web interface listening on http://127.0.0.1:{bound_port} (press Ctrl+C to stop).");
+
+        if should_open_browser {
+            let _ = open_browser(&browser_url);
+        }
+
+        axum::serve(listener, app)
+            .await
+            .map_err(|e| format!("web server error: {e}"))
+    })
+}
+
 /// Opens `url` in the user's default browser without printing the URL or token.
 pub fn open_browser(url: &str) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]

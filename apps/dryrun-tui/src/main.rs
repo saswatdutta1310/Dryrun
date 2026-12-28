@@ -7,7 +7,9 @@ use dryrun_core::shadow::WorkspaceEngine;
 use dryrun_core::{StoreConfig, default_data_dir};
 use dryrun_tui::cli::write_help;
 use dryrun_tui::llm::resolve_provider_from_env;
-use dryrun_tui::{CliError, OutputConfig, parse_run_args, run_one_shot_task, run_with_io};
+use dryrun_tui::{
+    CliError, OutputConfig, parse_run_args, parse_web_args, run_one_shot_task, run_with_io,
+};
 
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -46,6 +48,24 @@ fn main() {
             process::exit(1);
         }
         return;
+    }
+
+    match parse_web_args(&forwarded_args) {
+        Ok(Some(web_args)) => {
+            if let Err(msg) =
+                dryrun_web::serve_local_web(root, engine, web_args.port, web_args.open_browser)
+            {
+                let err = CliError::new(msg, "Check port availability and retry.");
+                let _ = err.write_to(&mut io::stderr(), &config);
+                process::exit(1);
+            }
+            return;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            let _ = err.write_to(&mut io::stderr(), &config);
+            process::exit(1);
+        }
     }
 
     let stdin = io::stdin();
