@@ -165,7 +165,7 @@ pub async fn get_state(State(state): State<Arc<WebState>>) -> Response {
     let transaction = match active_tx {
         Some(tx) => match engine.status(tx) {
             Ok(st) if !st.state.is_terminal() => {
-                build_review_dto(&*engine, &state.root, tx, &active_task.task).ok()
+                build_review_dto(&engine, &state.root, tx, &active_task.task).ok()
             }
             _ => None,
         },
@@ -302,7 +302,7 @@ pub async fn get_review(
     };
     let task = state.task_state.lock().await.task.clone();
     let engine = state.engine.lock().await;
-    match build_review_dto(&*engine, &state.root, tx, &task) {
+    match build_review_dto(&engine, &state.root, tx, &task) {
         Ok(dto) => Json(dto).into_response(),
         Err(err) => api_error(StatusCode::NOT_FOUND, err),
     }
@@ -499,7 +499,7 @@ fn build_history(engine: &dyn ShadowEngine, root: &Path) -> Result<Vec<HistoryRe
 }
 
 fn build_review_dto(
-    engine: &dyn ShadowEngine,
+    engine: &WorkspaceEngine,
     root: &Path,
     tx: TxId,
     task: &str,
@@ -566,7 +566,7 @@ fn build_review_dto(
     let mut risk_flags = summary.risk_flags.clone();
     risk_flags.extend(extra_secret_flags);
 
-    let risk_dtos: Vec<RiskFlagDto> = risk_flags
+    let mut risk_dtos: Vec<RiskFlagDto> = risk_flags
         .into_iter()
         .map(|f| RiskFlagDto {
             kind: match f.kind {
@@ -580,6 +580,7 @@ fn build_review_dto(
             reason: f.reason,
         })
         .collect();
+    risk_dtos.extend(collect_blocked_access_flags(engine, tx));
 
     let mut files = Vec::new();
     for (idx, change) in changes.iter().enumerate() {
@@ -765,6 +766,66 @@ fn build_review_dto(
         risk_flags: risk_dtos,
         files,
     })
+}
+
+fn collect_blocked_access_flags(engine: &WorkspaceEngine, tx: TxId) -> Vec<RiskFlagDto> {
+    let Ok(events) = engine.store().events(tx) else {
+        return Vec::new();
+    };
+
+    let mut flags = Vec::new();
+    for ev in events {
+        if ev.kind != "agent_tool_call" {
+            continue;
+        }
+        let Some(detail) = ev.detail.as_deref() else {
+            continue;
+        };
+        let Some((before_out, output)) = detail.split_once(" output=") else {
+            continue;
+        };
+        let Ok(out_val) = serde_json::from_str::<serde_json::Value>(output) else {
+            continue;
+        };
+        let Some(err_msg) = out_val.get("error").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let lower = err_msg.to_lowercase();
+        if !(lower.contains("blocked")
+            || lower.contains("traversal")
+            || lower.contains("outside")
+            || lower.contains("escapes")
+            || lower.contains("absolute")
+            || lower.contains("sensitive"))
+        {
+            continue;
+        }
+
+        let path = before_out
+            .split_once(" args=")
+            .and_then(|(_, args)| serde_json::from_str::<serde_json::Value>(args).ok())
+            .and_then(|v| {
+                v.get("path")
+                    .or_else(|| v.get("from"))
+                    .or_else(|| v.get("to"))
+                    .and_then(|p| p.as_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "(blocked path)".to_owned());
+
+        let reason = format!("Agent attempt to access this file was blocked: {err_msg}");
+        if !flags
+            .iter()
+            .any(|f: &RiskFlagDto| f.path == path && f.reason == reason)
+        {
+            flags.push(RiskFlagDto {
+                kind: "blocked_access".to_owned(),
+                path,
+                reason,
+            });
+        }
+    }
+    flags
 }
 
 fn format_cell_value(cell: &CellSnapshot) -> String {

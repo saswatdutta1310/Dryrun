@@ -55,21 +55,37 @@ pub fn run_tui(root: PathBuf, engine: WorkspaceEngine) -> Result<(), CliError> {
 
             match outcome_res {
                 Ok(outcome) => {
+                    let blocked = engine_slot
+                        .as_ref()
+                        .map(|e| crate::cli::collect_blocked_accesses(e, outcome.tx))
+                        .unwrap_or_default();
                     enter_review_or_error(
                         &mut app,
                         engine_slot.as_ref(),
                         outcome.tx,
                         |app, card| {
                             app.enter_review_from_outcome(card, &outcome);
+                            if !blocked.is_empty()
+                                && let Some(review) = app.review.as_mut()
+                            {
+                                review.status_banner = Some(blocked.join(" | "));
+                            }
                         },
                     );
                 }
                 Err(AgentError::Cancelled { tx }) => {
+                    let blocked = engine_slot
+                        .as_ref()
+                        .map(|e| crate::cli::collect_blocked_accesses(e, tx))
+                        .unwrap_or_default();
                     enter_review_or_error(&mut app, engine_slot.as_ref(), tx, |app, card| {
-                        app.enter_review_partial(
-                            card,
-                            format!("Task cancelled; {tx} is in PREVIEW for review or rewind."),
-                        );
+                        let mut msg =
+                            format!("Task cancelled; {tx} is in PREVIEW for review or rewind.");
+                        if !blocked.is_empty() {
+                            msg.push_str(" | ");
+                            msg.push_str(&blocked.join(" | "));
+                        }
+                        app.enter_review_partial(card, msg);
                     });
                 }
                 Err(AgentError::StepLimitExceeded { tx, max_steps }) => {

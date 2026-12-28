@@ -512,4 +512,48 @@ mod tests {
         assert_eq!(commit_resp.status(), StatusCode::OK);
         assert!(root.join("hello.txt").is_file());
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn review_includes_blocked_agent_file_access_flag() {
+        let (_dir, state) = test_state();
+        {
+            let mut eng = state.engine.lock().await;
+            let tx = eng.begin().unwrap_or_else(|e| panic!("begin: {e}"));
+            eng.store_mut()
+                .record_event(
+                    tx,
+                    "agent_tool_call",
+                    Some(
+                        r#"tool=shadow_read args={"path":".env"} output={"error":"access to sensitive path `.env` is blocked"}"#,
+                    ),
+                )
+                .unwrap_or_else(|e| panic!("record_event: {e}"));
+        }
+
+        let app = build_router(state);
+        let req = Request::builder()
+            .uri("/api/transactions/tx-1/review")
+            .header(header::HOST, "127.0.0.1:43210")
+            .header(header::AUTHORIZATION, "Bearer test-secret-token-123456")
+            .body(Body::empty())
+            .unwrap_or_else(|e| panic!("build req: {e}"));
+        let resp = app
+            .oneshot(req)
+            .await
+            .unwrap_or_else(|e| panic!("oneshot: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap_or_else(|e| panic!("read body: {e}"));
+        let json: serde_json::Value =
+            serde_json::from_slice(&body).unwrap_or_else(|e| panic!("json: {e}"));
+        let flags = json["riskFlags"]
+            .as_array()
+            .unwrap_or_else(|| panic!("riskFlags array"));
+        assert!(
+            flags
+                .iter()
+                .any(|f| f["kind"] == "blocked_access" && f["path"] == ".env")
+        );
+    }
 }

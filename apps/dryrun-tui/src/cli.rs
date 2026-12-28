@@ -515,16 +515,19 @@ pub fn run_one_shot_task(
         })?;
 
     let card = build_review_card(engine, outcome.tx)?;
+    let blocked_accesses = collect_blocked_accesses(engine, outcome.tx);
 
     if config.json {
+        let blocked_json: Vec<String> = blocked_accesses.iter().map(|s| json_str(s)).collect();
         writeln!(
             output,
-            "{{\"ok\":true,\"command\":\"run\",\"tx\":{},\"state\":{},\"steps_taken\":{},\"total_tokens\":{},\"assistant_message\":{},\"review\":{}}}",
+            "{{\"ok\":true,\"command\":\"run\",\"tx\":{},\"state\":{},\"steps_taken\":{},\"total_tokens\":{},\"assistant_message\":{},\"blocked_accesses\":[{}],\"review\":{}}}",
             json_str(&outcome.tx.to_string()),
             json_str(&outcome.final_state.to_string()),
             outcome.steps_taken,
             outcome.total_tokens.total_tokens,
             json_str(&outcome.assistant_message),
+            blocked_json.join(","),
             render_review_card(&card, config).trim_end()
         )
         .map_err(io_err)?;
@@ -541,6 +544,10 @@ pub fn run_one_shot_task(
     if !outcome.assistant_message.trim().is_empty() {
         writeln!(output, "Summary note: {}", outcome.assistant_message.trim()).map_err(io_err)?;
     }
+    for notice in &blocked_accesses {
+        let warn_tag = paint("[BLOCKED]", "33;1", config);
+        writeln!(output, "{warn_tag} {notice}").map_err(io_err)?;
+    }
     write!(output, "{}", render_review_card(&card, config)).map_err(io_err)?;
     writeln!(
         output,
@@ -549,6 +556,57 @@ pub fn run_one_shot_task(
     )
     .map_err(io_err)?;
     Ok(())
+}
+
+/// Collects human-readable notices for any agent file-access attempts that were blocked.
+#[must_use]
+pub(crate) fn collect_blocked_accesses(engine: &WorkspaceEngine, tx: TxId) -> Vec<String> {
+    let Ok(events) = engine.store().events(tx) else {
+        return Vec::new();
+    };
+
+    let mut notices = Vec::new();
+    for ev in events {
+        if ev.kind != "agent_tool_call" {
+            continue;
+        }
+        let Some(detail) = ev.detail.as_deref() else {
+            continue;
+        };
+        let Some(err_msg) = extract_blocked_tool_error(detail) else {
+            continue;
+        };
+        let tool = detail
+            .strip_prefix("tool=")
+            .and_then(|s| s.split_whitespace().next())
+            .unwrap_or("shadow_tool");
+        let notice = format!("Agent file access blocked ({tool}): {err_msg}");
+        if !notices.contains(&notice) {
+            notices.push(notice);
+        }
+    }
+    notices
+}
+
+fn extract_blocked_tool_error(detail: &str) -> Option<String> {
+    let (_, output) = detail.split_once(" output=")?;
+    let prefix = "{\"error\":\"";
+    let rest = output.strip_prefix(prefix)?;
+    let end = rest.rfind("\"}")?;
+    let raw = &rest[..end];
+    let unescaped = raw.replace("\\\"", "\"").replace("\\\\", "\\");
+    let lower = unescaped.to_lowercase();
+    if lower.contains("blocked")
+        || lower.contains("traversal")
+        || lower.contains("outside")
+        || lower.contains("escapes")
+        || lower.contains("absolute")
+        || lower.contains("sensitive")
+    {
+        Some(unescaped)
+    } else {
+        None
+    }
 }
 
 /// Parsed arguments for `dryrun web`.
@@ -848,6 +906,85 @@ mod tests {
         assert_eq!(status.state, TxState::Preview);
 
         let _ = fs::remove_dir_all(root.parent().unwrap_or(&root));
+        Ok(())
+    }
+
+    #[test]
+    fn run_one_shot_task_reports_blocked_agent_file_access() -> Result<(), CliError> {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+        use dryrun_llm::{BoxEventStream, CompletionRequest, LlmError, LlmProvider, StreamEvent};
+        use futures::stream;
+
+        struct ScriptedProvider {
+            responses: Mutex<VecDeque<Vec<StreamEvent>>>,
+        }
+
+        #[async_trait]
+        impl LlmProvider for ScriptedProvider {
+            fn name(&self) -> &str {
+                "scripted"
+            }
+
+            async fn stream_completion(
+                &self,
+                _request: CompletionRequest,
+            ) -> Result<BoxEventStream<'_>, LlmError> {
+                let events = self
+                    .responses
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pop_front()
+                    .unwrap_or_default();
+                Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+            }
+        }
+
+        let (_dir, root, data) = test_dirs("blocked_access").map_err(io_err)?;
+        fs::write(root.join(".env"), b"SECRET=123\n").map_err(io_err)?;
+        let mut engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)?;
+
+        let provider = ScriptedProvider {
+            responses: Mutex::new(VecDeque::from([
+                vec![
+                    StreamEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some("call_1".to_owned()),
+                        name: Some("shadow_read".to_owned()),
+                        arguments_delta: r#"{"path":".env"}"#.to_owned(),
+                    },
+                    StreamEvent::Done {
+                        finish_reason: None,
+                    },
+                ],
+                vec![
+                    StreamEvent::TextDelta("Could not read .env.".to_owned()),
+                    StreamEvent::Done {
+                        finish_reason: None,
+                    },
+                ],
+            ])),
+        };
+
+        let mut out = Vec::new();
+        let cfg = OutputConfig {
+            json: false,
+            no_color: true,
+        };
+        run_one_shot_task(
+            &mut engine,
+            &provider,
+            &AgentConfig::new("gpt-4o-mini"),
+            "read .env",
+            &mut out,
+            &cfg,
+        )?;
+
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(rendered.contains("[BLOCKED]"));
+        assert!(rendered.contains(".env"));
         Ok(())
     }
 
