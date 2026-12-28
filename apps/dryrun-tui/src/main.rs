@@ -1,20 +1,95 @@
 use std::env;
 use std::io;
+use std::path::PathBuf;
 use std::process;
 
-use dryrun_tui::{InMemoryEngine, OutputConfig, run_with_io};
+use dryrun_core::shadow::WorkspaceEngine;
+use dryrun_core::{StoreConfig, default_data_dir};
+use dryrun_tui::{CliError, OutputConfig, run_with_io};
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let mut engine = InMemoryEngine::new();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let config = OutputConfig::from_args_and_env(&raw_args);
+
+    let (root, data_dir, forwarded_args) = match extract_engine_flags(&raw_args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let _ = err.write_to(&mut io::stderr(), &config);
+            process::exit(1);
+        }
+    };
+
+    let mut engine = match WorkspaceEngine::open(StoreConfig::new(data_dir), root) {
+        Ok(engine) => engine,
+        Err(err) => {
+            let cli_err = CliError::from(err);
+            let _ = cli_err.write_to(&mut io::stderr(), &config);
+            process::exit(1);
+        }
+    };
+
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let stdout = io::stdout();
     let mut output = stdout.lock();
-    let config = OutputConfig::from_args_and_env(&args);
 
-    if let Err(err) = run_with_io(&args, &mut engine, &mut input, &mut output, &config) {
+    if let Err(err) = run_with_io(
+        &forwarded_args,
+        &mut engine,
+        &mut input,
+        &mut output,
+        &config,
+    ) {
         let _ = err.write_to(&mut io::stderr(), &config);
         process::exit(1);
     }
+}
+
+fn extract_engine_flags(args: &[String]) -> Result<(PathBuf, PathBuf, Vec<String>), CliError> {
+    let mut root: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut forwarded = Vec::with_capacity(args.len());
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    CliError::new(
+                        "Missing directory path after '--root'.",
+                        "Pass a workspace path like '--root .'.",
+                    )
+                })?;
+                root = Some(PathBuf::from(val));
+            }
+            "--data-dir" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    CliError::new(
+                        "Missing directory path after '--data-dir'.",
+                        "Pass a state directory path like '--data-dir /tmp/dryrun-data'.",
+                    )
+                })?;
+                data_dir = Some(PathBuf::from(val));
+            }
+            _ => forwarded.push(args[i].clone()),
+        }
+        i += 1;
+    }
+
+    let resolved_root = match root {
+        Some(r) => r,
+        None => env::current_dir().map_err(|e| {
+            CliError::new(
+                format!("Failed to determine current directory: {e}."),
+                "Pass '--root <path>' explicitly.",
+            )
+        })?,
+    };
+    let resolved_data_dir = match data_dir {
+        Some(d) => d,
+        None => default_data_dir().map_err(CliError::from)?,
+    };
+    Ok((resolved_root, resolved_data_dir, forwarded))
 }

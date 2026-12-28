@@ -415,12 +415,34 @@ fn io_err(err: std::io::Error) -> CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::InMemoryEngine;
+    use dryrun_core::StoreConfig;
+    use dryrun_core::shadow::WorkspaceEngine;
+    use std::fs;
     use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_dirs(label: &str) -> std::io::Result<(PathBuf, PathBuf)> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "dryrun_cli_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let root = base.join("root");
+        let data = base.join("data");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&data)?;
+        Ok((root, data))
+    }
 
     fn run(
         args: &[&str],
-        engine: &mut InMemoryEngine,
+        engine: &mut WorkspaceEngine,
         stdin_data: &str,
     ) -> Result<String, CliError> {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
@@ -436,7 +458,9 @@ mod tests {
 
     #[test]
     fn supports_full_transaction_lifecycle_and_selection() -> Result<(), CliError> {
-        let mut engine = InMemoryEngine::new();
+        let (root, data) = test_dirs("lifecycle").map_err(io_err)?;
+        let mut engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)?;
+
         assert!(run(&["begin"], &mut engine, "")?.contains("tx-1"));
         run(&["write", "a.txt", "hello"], &mut engine, "")?;
         run(&["write", "b.txt", "skip-me"], &mut engine, "")?;
@@ -445,13 +469,13 @@ mod tests {
         // Without --yes and answering 'n', commit cancels.
         let cancelled = run(&["commit"], &mut engine, "n\n")?;
         assert!(cancelled.contains("[CANCELLED]"));
-        assert!(engine.host_files().is_empty());
+        assert!(!root.join("a.txt").exists());
 
         // Commit only a.txt with --yes.
         let committed = run(&["commit", "--only", "a.txt", "--yes"], &mut engine, "")?;
         assert!(committed.contains("committed 1 file(s), skipped 1 file(s)"));
-        assert!(engine.host_files().contains_key(&RelPath::new("a.txt")?));
-        assert!(!engine.host_files().contains_key(&RelPath::new("c.txt")?));
+        assert!(root.join("a.txt").is_file());
+        assert!(!root.join("c.txt").exists());
 
         // Undo committed tx-1 creates tx-2.
         let undo_out = run(&["undo", "tx-1"], &mut engine, "")?;
@@ -464,23 +488,25 @@ mod tests {
         let hist = run(&["history"], &mut engine, "")?;
         assert!(hist.contains("tx-1 [COMMITTED]"));
         assert!(hist.contains("tx-2 [ROLLED_BACK]"));
+
+        let _ = fs::remove_dir_all(root.parent().unwrap_or(&root));
         Ok(())
     }
 
     #[test]
     fn resolves_conflicts_and_supports_rm_and_exclude() -> Result<(), CliError> {
-        let mut engine = InMemoryEngine::new();
-        let tx = engine.begin()?;
-        let p1 = RelPath::new("keep.txt")?;
-        let p2 = RelPath::new("drop.txt")?;
-        engine.write(tx, &p1, b"v1")?;
-        engine.write(tx, &p2, b"v2")?;
-        engine.commit(tx, &Selection::All)?;
+        let (root, data) = test_dirs("conflicts").map_err(io_err)?;
+        fs::write(root.join("keep.txt"), b"v1").map_err(io_err)?;
+        fs::write(root.join("drop.txt"), b"v2").map_err(io_err)?;
+
+        let mut engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)?;
 
         run(&["begin"], &mut engine, "")?;
         run(&["rm", "drop.txt"], &mut engine, "")?;
-        run(&["write", "keep.txt", "v2"], &mut engine, "")?;
-        engine.inject_conflict(TxId::new(2), p1)?;
+        run(&["write", "keep.txt", "v2-shadow"], &mut engine, "")?;
+
+        // Edit keep.txt outside the transaction to trigger a real conflict.
+        fs::write(root.join("keep.txt"), b"v2-host").map_err(io_err)?;
 
         let blocked = run(&["commit", "--yes"], &mut engine, "")?;
         assert!(blocked.contains("[CONFLICT]"));
@@ -492,6 +518,13 @@ mod tests {
             "",
         )?;
         assert!(done.contains("committed 1 file(s), skipped 1 file(s)"));
+        assert_eq!(
+            fs::read(root.join("keep.txt")).map_err(io_err)?,
+            b"v2-shadow"
+        );
+        assert!(root.join("drop.txt").is_file());
+
+        let _ = fs::remove_dir_all(root.parent().unwrap_or(&root));
         Ok(())
     }
 }

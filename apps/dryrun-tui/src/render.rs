@@ -443,17 +443,38 @@ pub fn format_engine_error(err: &Error) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::InMemoryEngine;
-    use dryrun_api::{RelPath, Selection};
+    use dryrun_api::RelPath;
+    use dryrun_core::StoreConfig;
+    use dryrun_core::shadow::WorkspaceEngine;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_dirs(label: &str) -> (PathBuf, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "dryrun_render_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let root = base.join("root");
+        let data = base.join("data");
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::create_dir_all(&root);
+        let _ = fs::create_dir_all(&data);
+        (root, data)
+    }
 
     #[test]
     fn review_card_renders_summary_then_risk_flags_then_grouped_actions() -> Result<(), Error> {
-        let mut host = BTreeMap::new();
-        host.insert(RelPath::new("notes.txt")?, b"line1\n".to_vec());
-        host.insert(RelPath::new("old.txt")?, b"remove me".to_vec());
-        host.insert(RelPath::new("move.txt")?, b"same".to_vec());
+        let (root, data) = test_dirs("card");
+        let _ = fs::write(root.join("notes.txt"), b"line1\n");
+        let _ = fs::write(root.join("old.txt"), b"remove me");
+        let _ = fs::write(root.join("move.txt"), b"same");
 
-        let mut engine = InMemoryEngine::with_files(host);
+        let mut engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)?;
         let tx = engine.begin()?;
         engine.write(
             tx,
@@ -485,13 +506,14 @@ mod tests {
         assert!(rendered.contains("Renamed (1):\n    [R] move.txt -> moved.txt"));
         assert!(rendered.contains("Deleted (1):\n    [-] old.txt"));
 
-        let _ = Selection::All;
+        let _ = fs::remove_dir_all(root.parent().unwrap_or(&root));
         Ok(())
     }
 
     #[test]
     fn json_and_no_color_modes_behave_correctly() -> Result<(), Error> {
-        let mut engine = InMemoryEngine::new();
+        let (root, data) = test_dirs("modes");
+        let mut engine = WorkspaceEngine::open(StoreConfig::new(&data), &root)?;
         let tx = engine.begin()?;
         engine.write(tx, &RelPath::new("a.txt")?, b"hello")?;
         let card = build_review_card(&engine, tx)?;
@@ -526,6 +548,8 @@ mod tests {
         assert!(!no_color_out.contains('\x1b'));
         assert!(no_color_out.contains("[+]"));
         assert!(no_color_out.contains("[NONE]"));
+
+        let _ = fs::remove_dir_all(root.parent().unwrap_or(&root));
         Ok(())
     }
 }
