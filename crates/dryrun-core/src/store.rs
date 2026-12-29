@@ -113,32 +113,41 @@ impl Store {
         {
             let mut stmt = db_tx
                 .prepare(
-                    "SELECT root FROM transactions WHERE state NOT IN ('COMMITTED', 'ROLLED_BACK')",
+                    "SELECT id, root FROM transactions WHERE state NOT IN ('COMMITTED', 'ROLLED_BACK')",
                 )
                 .map_err(|e| Error::Engine {
                     path: None,
                     message: format!("failed to query open transactions: {e}"),
                 })?;
 
-            let open_roots = stmt
-                .query_map([], |row| row.get::<_, String>(0))
+            let open_rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
                 .map_err(|e| Error::Engine {
                     path: None,
                     message: format!("failed to iterate open transactions: {e}"),
                 })?;
 
-            for existing_result in open_roots {
-                let existing_str = existing_result.map_err(|e| Error::Engine {
+            for existing_result in open_rows {
+                let (raw_existing_id, existing_str) =
+                    existing_result.map_err(|e| Error::Engine {
+                        path: None,
+                        message: format!("failed to read open transaction root: {e}"),
+                    })?;
+                let existing_id = u64::try_from(raw_existing_id).map_err(|_| Error::Engine {
                     path: None,
-                    message: format!("failed to read open transaction root: {e}"),
+                    message: format!("invalid open transaction row id: {raw_existing_id}"),
                 })?;
+                let existing_tx = TxId::new(existing_id);
                 let existing_path = PathBuf::from(&existing_str);
                 if existing_path == normalized {
                     return Err(Error::Engine {
                         path: None,
                         message: format!(
-                            "an open transaction already exists for root `{}`",
-                            normalized.display()
+                            "an open transaction ({existing_tx}) already exists for folder `{}`; run `dryrun status` or `dryrun rollback` in `{}`",
+                            existing_path.display(),
+                            existing_path.display(),
                         ),
                     });
                 }
@@ -147,9 +156,10 @@ impl Store {
                     return Err(Error::Engine {
                         path: None,
                         message: format!(
-                            "nested root `{}` conflicts with open transaction root `{}`",
+                            "nested folder `{}` conflicts with open transaction ({existing_tx}) in `{}`; run `dryrun status` or `dryrun rollback` in `{}`",
                             normalized.display(),
-                            existing_path.display()
+                            existing_path.display(),
+                            existing_path.display(),
                         ),
                     });
                 }
@@ -729,11 +739,33 @@ mod tests {
             "new transaction starts in BEGIN"
         );
 
-        // Same root while open -> rejected.
-        assert!(store.create_transaction(&root).is_err());
+        // Same root while open -> rejected with folder, tx ID, and status/rollback guidance.
+        let same_err = match store.create_transaction(&root) {
+            Err(e) => e,
+            Ok(id) => panic!("expected same root to be blocked, got {id}"),
+        };
+        let same_msg = same_err.to_string();
+        assert!(same_msg.contains(&tx1.to_string()), "got: {same_msg}");
+        assert!(
+            same_msg.contains(&root.display().to_string()),
+            "got: {same_msg}"
+        );
+        assert!(same_msg.contains("dryrun status"), "got: {same_msg}");
+        assert!(same_msg.contains("dryrun rollback"), "got: {same_msg}");
 
-        // Descendant root while open -> rejected.
-        assert!(store.create_transaction(&child).is_err());
+        // Descendant root while open -> rejected with existing folder, tx ID, and guidance.
+        let child_err = match store.create_transaction(&child) {
+            Err(e) => e,
+            Ok(id) => panic!("expected child root to be blocked, got {id}"),
+        };
+        let child_msg = child_err.to_string();
+        assert!(child_msg.contains(&tx1.to_string()), "got: {child_msg}");
+        assert!(
+            child_msg.contains(&root.display().to_string()),
+            "got: {child_msg}"
+        );
+        assert!(child_msg.contains("dryrun status"), "got: {child_msg}");
+        assert!(child_msg.contains("dryrun rollback"), "got: {child_msg}");
 
         // Ancestor root while open -> rejected.
         assert!(store.create_transaction(workspace.path()).is_err());

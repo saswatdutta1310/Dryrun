@@ -585,10 +585,12 @@ pub fn format_engine_error(err: &Error) -> (String, String) {
             let loc = path
                 .as_ref()
                 .map_or_else(String::new, |p| format!(" at '{p}'"));
-            (
-                format!("Engine error{loc}: {message}."),
-                "Check the file state and retry the command.".to_owned(),
-            )
+            let next = if message.contains("dryrun status") && message.contains("dryrun rollback") {
+                "Run 'dryrun status' or 'dryrun rollback' in that folder.".to_owned()
+            } else {
+                "Check the file state and retry the command.".to_owned()
+            };
+            (format!("Engine error{loc}: {message}."), next)
         }
     }
 }
