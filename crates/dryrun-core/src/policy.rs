@@ -1,4 +1,10 @@
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
 use dryrun_api::{Error, RelPath};
+
+const IGNORED_SEGMENTS: &[&str] = &["node_modules", "target"];
 
 const BLOCKED_SEGMENTS: &[&str] = &[
     ".env",
@@ -69,6 +75,151 @@ pub fn ensure_writable_path(rel: &RelPath) -> Result<(), Error> {
         });
     }
     Ok(())
+}
+
+/// Parsed `.dryrunignore` rules plus built-in skipped directories (`.git`, `node_modules`, `target`).
+#[derive(Debug, Clone, Default)]
+pub struct IgnoreRules {
+    patterns: Vec<IgnorePattern>,
+}
+
+#[derive(Debug, Clone)]
+struct IgnorePattern {
+    pattern: String,
+    anchored: bool,
+}
+
+impl IgnoreRules {
+    /// Loads `.dryrunignore` from `root` if present.
+    pub fn from_root(root: &Path) -> Result<Self, Error> {
+        let ignore_path = root.join(".dryrunignore");
+        let content = match fs::read_to_string(&ignore_path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(Error::Engine {
+                    path: None,
+                    message: format!("failed to read `{}`: {e}", ignore_path.display()),
+                });
+            }
+        };
+
+        let mut patterns = Vec::new();
+        for raw_line in content.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let without_leading = trimmed.strip_prefix('/').unwrap_or(trimmed);
+            let had_leading_slash = trimmed.starts_with('/');
+            let pat = without_leading.trim_end_matches('/');
+            if pat.is_empty() {
+                continue;
+            }
+            let anchored = had_leading_slash || pat.contains('/');
+            patterns.push(IgnorePattern {
+                pattern: pat.to_owned(),
+                anchored,
+            });
+        }
+
+        Ok(Self { patterns })
+    }
+
+    /// Returns `true` if `rel` is a built-in skipped directory or matches `.dryrunignore`.
+    #[must_use]
+    pub fn is_ignored(&self, rel: &RelPath) -> bool {
+        if is_default_ignored_path(rel) {
+            return true;
+        }
+
+        let rel_str = rel.as_str();
+        for rule in &self.patterns {
+            if rule.anchored {
+                if glob_matches(&rule.pattern, rel_str) || matches_prefix(&rule.pattern, rel_str) {
+                    return true;
+                }
+            } else {
+                for segment in rel_str.split('/') {
+                    if glob_matches(&rule.pattern, segment) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Returns `true` if `rel` lies inside `.git`, `node_modules`, or `target`.
+#[must_use]
+pub fn is_default_ignored_path(rel: &RelPath) -> bool {
+    rel.as_str()
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(".git") || IGNORED_SEGMENTS.contains(&seg))
+}
+
+/// Rejects `rel` if it is skipped by default rules (`.git`, `node_modules`, `target`) or `.dryrunignore`.
+pub fn ensure_not_ignored(root: &Path, rel: &RelPath) -> Result<(), Error> {
+    let rules = IgnoreRules::from_root(root)?;
+    if rules.is_ignored(rel) {
+        return Err(Error::Engine {
+            path: Some(rel.clone()),
+            message: format!(
+                "path `{rel}` is skipped (ignored by dryrun); reads and writes to skipped paths are refused"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn matches_prefix(pattern: &str, rel_str: &str) -> bool {
+    let mut idx = 0;
+    for part in rel_str.split('/') {
+        if idx > 0 {
+            idx += 1;
+        }
+        idx += part.len();
+        if idx < rel_str.len() && glob_matches(pattern, &rel_str[..idx]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+
+    for i in 1..=p.len() {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+
+    for i in 1..=p.len() {
+        let is_double_star = p[i - 1] == '*' && i >= 2 && p[i - 2] == '*';
+        for j in 1..=t.len() {
+            if p[i - 1] == '*' {
+                let char_match = if is_double_star || t[j - 1] != '/' {
+                    dp[i][j - 1]
+                } else {
+                    false
+                };
+                dp[i][j] = dp[i - 1][j] || char_match;
+            } else if p[i - 1] == '?' {
+                if t[j - 1] != '/' {
+                    dp[i][j] = dp[i - 1][j - 1];
+                }
+            } else if p[i - 1] == t[j - 1] {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+
+    dp[p.len()][t.len()]
 }
 
 #[cfg(test)]

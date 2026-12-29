@@ -19,7 +19,7 @@ use crate::journal::{
 };
 use crate::lock::{LockGuard, acquire_locks};
 use crate::manifest::{EntryKind, SAMPLED_HASH_THRESHOLD_BYTES, hash_open_file};
-use crate::policy::ensure_writable_path;
+use crate::policy::{ensure_not_ignored, ensure_writable_path};
 use crate::store::{
     Store, StoreConfig, normalize_root, parse_state, path_to_str, unix_timestamp_secs,
 };
@@ -43,6 +43,7 @@ impl Store {
     /// Reads `path` from either the original merge base or the shadow workspace.
     pub fn read(&self, tx: TxId, path: &RelPath, view: ReadView) -> Result<Vec<u8>, Error> {
         let root = self.tx_root(tx)?;
+        ensure_not_ignored(&root, path)?;
         let jail = RootJail::new(&root)?;
         let abs_path = jail.resolve(path)?;
         let blobs = BlobStore::new(&self.data_dir)?;
@@ -76,6 +77,7 @@ impl Store {
         self.ensure_writable_state(tx)?;
         ensure_writable_path(path)?;
         let root = self.tx_root(tx)?;
+        ensure_not_ignored(&root, path)?;
         let jail = RootJail::new(&root)?;
         let abs_path = jail.resolve(path)?;
         let blobs = BlobStore::new(&self.data_dir)?;
@@ -125,6 +127,7 @@ impl Store {
         self.ensure_writable_state(tx)?;
         ensure_writable_path(path)?;
         let root = self.tx_root(tx)?;
+        ensure_not_ignored(&root, path)?;
         let jail = RootJail::new(&root)?;
         let abs_path = jail.resolve(path)?;
         let blobs = BlobStore::new(&self.data_dir)?;
@@ -174,6 +177,8 @@ impl Store {
         }
 
         let root = self.tx_root(tx)?;
+        ensure_not_ignored(&root, from)?;
+        ensure_not_ignored(&root, to)?;
         let jail = RootJail::new(&root)?;
         let abs_from = jail.resolve(from)?;
         let abs_to = jail.resolve(to)?;
@@ -2775,11 +2780,12 @@ mod tests {
             .begin_at(workspace.path())
             .unwrap_or_else(|e| panic!("begin: {e}"));
 
-        // Reading .git/config is still allowed, but writing/deleting/renaming under .git/ is blocked.
-        assert_eq!(
-            store.read(tx, &rel(".git/config"), ReadView::Shadow),
-            Ok(b"[core]\n".to_vec())
-        );
+        // Reading, writing, deleting, and renaming under .git/ are all blocked.
+        let read_err = match store.read(tx, &rel(".git/config"), ReadView::Shadow) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("expected .git/config read to be refused"),
+        };
+        assert!(read_err.contains("skipped"), "got: {read_err}");
         assert!(store.write(tx, &rel(".git/config"), b"evil").is_err());
         assert!(store.write(tx, &rel("sub/.GIT/HEAD"), b"evil").is_err());
         assert!(store.delete(tx, &rel(".git/config")).is_err());
@@ -2793,5 +2799,61 @@ mod tests {
                 .rename(tx, &rel(".git/config"), &rel("stolen_config"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn refuses_reads_and_writes_to_skipped_and_dryrunignore_paths() {
+        let data_dir = TempDir::new().unwrap_or_else(|e| panic!("data_dir: {e}"));
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        std::fs::write(workspace.path().join(".dryrunignore"), b"dist/\n*.log\n")
+            .unwrap_or_else(|e| panic!("write .dryrunignore: {e}"));
+        std::fs::create_dir_all(workspace.path().join("node_modules/pkg"))
+            .unwrap_or_else(|e| panic!("mkdir node_modules: {e}"));
+        std::fs::write(
+            workspace.path().join("node_modules/pkg/index.js"),
+            b"module.exports = {};",
+        )
+        .unwrap_or_else(|e| panic!("write node_modules: {e}"));
+        std::fs::create_dir_all(workspace.path().join("target/debug"))
+            .unwrap_or_else(|e| panic!("mkdir target: {e}"));
+        std::fs::write(workspace.path().join("target/debug/bin"), b"elf")
+            .unwrap_or_else(|e| panic!("write target: {e}"));
+        std::fs::create_dir_all(workspace.path().join("dist"))
+            .unwrap_or_else(|e| panic!("mkdir dist: {e}"));
+        std::fs::write(workspace.path().join("dist/app.js"), b"console.log(1);")
+            .unwrap_or_else(|e| panic!("write dist: {e}"));
+        std::fs::write(workspace.path().join("app.log"), b"info")
+            .unwrap_or_else(|e| panic!("write app.log: {e}"));
+
+        let mut store =
+            Store::open(StoreConfig::new(data_dir.path())).unwrap_or_else(|e| panic!("open: {e}"));
+        let tx = store
+            .begin_at(workspace.path())
+            .unwrap_or_else(|e| panic!("begin: {e}"));
+
+        for skipped in [
+            "node_modules/pkg/index.js",
+            "target/debug/bin",
+            "dist/app.js",
+            "app.log",
+        ] {
+            let r_err = match store.read(tx, &rel(skipped), ReadView::Shadow) {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("expected read of {skipped} to be refused"),
+            };
+            assert!(
+                r_err.contains("skipped") && r_err.contains(skipped),
+                "unexpected read error for {skipped}: {r_err}"
+            );
+
+            let w_err = match store.write(tx, &rel(skipped), b"modified") {
+                Err(e) => e.to_string(),
+                Ok(()) => panic!("expected write to {skipped} to be refused"),
+            };
+            assert!(
+                w_err.contains("skipped") && w_err.contains(skipped),
+                "unexpected write error for {skipped}: {w_err}"
+            );
+        }
     }
 }

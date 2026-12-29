@@ -7,7 +7,7 @@ use dryrun_api::{Error, RelPath};
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::jail::RootJail;
-use crate::policy::is_sensitive_path;
+use crate::policy::{IgnoreRules, is_sensitive_path};
 
 /// Files larger than 500 MiB use a sampled XXH3-128 hash.
 pub const SAMPLED_HASH_THRESHOLD_BYTES: u64 = 500 * 1024 * 1024;
@@ -68,8 +68,15 @@ pub fn scan_directory_with_threshold(
     sampled_threshold: u64,
 ) -> Result<Vec<ManifestEntry>, Error> {
     let jail = RootJail::new(root)?;
+    let ignore_rules = IgnoreRules::from_root(jail.root())?;
     let mut entries = Vec::new();
-    scan_dir_recursive(jail.root(), None, sampled_threshold, &mut entries)?;
+    scan_dir_recursive(
+        jail.root(),
+        None,
+        sampled_threshold,
+        &ignore_rules,
+        &mut entries,
+    )?;
     Ok(entries)
 }
 
@@ -77,6 +84,7 @@ fn scan_dir_recursive(
     dir_path: &Path,
     prefix: Option<&RelPath>,
     sampled_threshold: u64,
+    ignore_rules: &IgnoreRules,
     out: &mut Vec<ManifestEntry>,
 ) -> Result<(), Error> {
     let read_dir = fs::read_dir(dir_path).map_err(|e| Error::Engine {
@@ -110,7 +118,7 @@ fn scan_dir_recursive(
         };
         let rel = RelPath::new(rel_str)?;
 
-        if is_sensitive_path(&rel) {
+        if is_sensitive_path(&rel) || ignore_rules.is_ignored(&rel) {
             continue;
         }
 
@@ -143,7 +151,13 @@ fn scan_dir_recursive(
                 xxh3_128: None,
                 is_sampled: false,
             });
-            scan_dir_recursive(&child_path, Some(&rel), sampled_threshold, out)?;
+            scan_dir_recursive(
+                &child_path,
+                Some(&rel),
+                sampled_threshold,
+                ignore_rules,
+                out,
+            )?;
         } else {
             let size = meta.len();
             let (hash, is_sampled) = hash_file(&child_path, &rel, size, sampled_threshold)?;
@@ -309,9 +323,9 @@ mod tests {
 
         let entries = scan_directory(workspace.path()).unwrap_or_else(|e| panic!("scan: {e}"));
         let paths: Vec<&str> = entries.iter().map(|e| e.rel_path.as_str()).collect();
-        assert_eq!(paths, vec![".git", "src", "src/main.rs"]);
+        assert_eq!(paths, vec!["src", "src/main.rs"]);
 
-        let main_entry = &entries[2];
+        let main_entry = &entries[1];
         assert_eq!(main_entry.entry_kind, EntryKind::File);
         assert_eq!(main_entry.size, 12);
         assert!(!main_entry.is_sampled);
@@ -320,6 +334,49 @@ mod tests {
             Some(xxh3_128(b"fn main() {}").to_le_bytes())
         );
         assert_eq!(SAMPLED_HASH_THRESHOLD_BYTES, 500 * 1024 * 1024);
+    }
+
+    #[test]
+    fn skips_git_node_modules_target_and_dryrunignore_patterns() {
+        let workspace = TempDir::new().unwrap_or_else(|e| panic!("workspace: {e}"));
+        std::fs::write(
+            workspace.path().join(".dryrunignore"),
+            b"# comment\ndist/\n*.log\n/docs/generated\n",
+        )
+        .unwrap_or_else(|e| panic!("write .dryrunignore: {e}"));
+
+        for dir in [
+            ".git/objects",
+            "node_modules/pkg",
+            "target/debug",
+            "dist",
+            "docs/generated",
+            "src",
+        ] {
+            std::fs::create_dir_all(workspace.path().join(dir))
+                .unwrap_or_else(|e| panic!("mkdir {dir}: {e}"));
+        }
+        std::fs::write(workspace.path().join(".git/HEAD"), b"ref: main")
+            .unwrap_or_else(|e| panic!("write HEAD: {e}"));
+        std::fs::write(
+            workspace.path().join("node_modules/pkg/index.js"),
+            b"module.exports = {};",
+        )
+        .unwrap_or_else(|e| panic!("write node_modules: {e}"));
+        std::fs::write(workspace.path().join("target/debug/app"), b"bin")
+            .unwrap_or_else(|e| panic!("write target: {e}"));
+        std::fs::write(workspace.path().join("dist/bundle.js"), b"bundle")
+            .unwrap_or_else(|e| panic!("write dist: {e}"));
+        std::fs::write(workspace.path().join("docs/generated/api.md"), b"# api")
+            .unwrap_or_else(|e| panic!("write generated: {e}"));
+        std::fs::write(workspace.path().join("src/debug.log"), b"log")
+            .unwrap_or_else(|e| panic!("write log: {e}"));
+        std::fs::write(workspace.path().join("src/lib.rs"), b"pub fn ok() {}")
+            .unwrap_or_else(|e| panic!("write lib.rs: {e}"));
+
+        let entries = scan_directory(workspace.path()).unwrap_or_else(|e| panic!("scan: {e}"));
+        let paths: Vec<&str> = entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(paths, vec![".dryrunignore", "docs", "src", "src/lib.rs"]);
     }
 
     #[test]
