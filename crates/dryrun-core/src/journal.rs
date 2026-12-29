@@ -75,6 +75,15 @@ pub fn tx_journal_path(root: &Path, tx: TxId) -> PathBuf {
     tx_undo_dir(root, tx).join(JOURNAL_FILE_NAME)
 }
 
+/// Removes `stage_dir` and removes `<root>/.dryrun_stage` if it is now empty.
+pub fn cleanup_stage_dir(root: &Path, stage_dir: &Path) {
+    if stage_dir.exists() {
+        let _ = fs::remove_dir_all(stage_dir);
+    }
+    // `remove_dir` only succeeds when `.dryrun_stage` is empty; undo data in `.dryrun_undo` is kept.
+    let _ = fs::remove_dir(root.join(STAGE_DIR_NAME));
+}
+
 /// Stages all selected changes inside `<root>/.dryrun_stage/tx-<id>`, fsyncs them,
 /// and writes `<root>/.dryrun_undo/tx-<id>/tx_journal.json`.
 pub fn stage_and_write_journal(
@@ -317,9 +326,7 @@ pub fn recover_interrupted_commits(store: &mut Store) -> Result<Vec<TxId>, Error
         let journal_path = tx_journal_path(&root, tx);
 
         if !journal_path.exists() {
-            if stage_dir.exists() {
-                let _ = fs::remove_dir_all(&stage_dir);
-            }
+            cleanup_stage_dir(&root, &stage_dir);
             if state_str == "COMMITTING" {
                 store.transition(tx, TxState::RolledBack)?;
                 recovered.push(tx);
@@ -332,7 +339,7 @@ pub fn recover_interrupted_commits(store: &mut Store) -> Result<Vec<TxId>, Error
             JournalPhase::Staged | JournalPhase::BackingUp => {
                 // Restore any originals already moved into undo_dir back to root.
                 restore_undo_to_root(&journal, &root, &undo_dir)?;
-                let _ = fs::remove_dir_all(&stage_dir);
+                cleanup_stage_dir(&root, &stage_dir);
                 let _ = fs::remove_dir_all(&undo_dir);
                 store.transition(tx, TxState::RolledBack)?;
                 recovered.push(tx);
@@ -340,7 +347,7 @@ pub fn recover_interrupted_commits(store: &mut Store) -> Result<Vec<TxId>, Error
             JournalPhase::Applying => {
                 // Roll forward: finish moving any remaining staged files into root.
                 apply_remaining_staged(&journal, &root, &stage_dir)?;
-                let _ = fs::remove_dir_all(&stage_dir);
+                cleanup_stage_dir(&root, &stage_dir);
                 fsync_dir(&root)?;
                 journal.phase = JournalPhase::Committed;
                 write_journal_atomic(&journal_path, &journal)?;
@@ -348,7 +355,7 @@ pub fn recover_interrupted_commits(store: &mut Store) -> Result<Vec<TxId>, Error
                 recovered.push(tx);
             }
             JournalPhase::Committed => {
-                let _ = fs::remove_dir_all(&stage_dir);
+                cleanup_stage_dir(&root, &stage_dir);
                 if state_str != "COMMITTED" {
                     store.transition(tx, TxState::Committed)?;
                     recovered.push(tx);
@@ -729,5 +736,30 @@ mod tests {
             std::fs::read(&path).unwrap_or_else(|e| panic!("read: {e}")),
             b"immutable"
         );
+    }
+
+    #[test]
+    fn cleanup_stage_dir_removes_root_only_when_empty() {
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let root = dir.path();
+        let tx1_stage = super::tx_stage_dir(root, dryrun_api::TxId::new(1));
+        let tx2_stage = super::tx_stage_dir(root, dryrun_api::TxId::new(2));
+        let undo_dir = super::tx_undo_dir(root, dryrun_api::TxId::new(1));
+
+        std::fs::create_dir_all(&tx1_stage).unwrap_or_else(|e| panic!("mkdir tx1: {e}"));
+        std::fs::create_dir_all(&tx2_stage).unwrap_or_else(|e| panic!("mkdir tx2: {e}"));
+        std::fs::create_dir_all(&undo_dir).unwrap_or_else(|e| panic!("mkdir undo: {e}"));
+        std::fs::write(undo_dir.join("tx_journal.json"), b"{}")
+            .unwrap_or_else(|e| panic!("write undo: {e}"));
+
+        // Removing tx1 leaves tx2 in .dryrun_stage, so .dryrun_stage stays.
+        super::cleanup_stage_dir(root, &tx1_stage);
+        assert!(!tx1_stage.exists());
+        assert!(root.join(super::STAGE_DIR_NAME).is_dir());
+
+        // Removing tx2 empties .dryrun_stage, so .dryrun_stage is removed while .dryrun_undo stays.
+        super::cleanup_stage_dir(root, &tx2_stage);
+        assert!(!root.join(super::STAGE_DIR_NAME).exists());
+        assert!(undo_dir.join("tx_journal.json").is_file());
     }
 }

@@ -14,8 +14,8 @@ use crate::blob::{BlobHash, BlobStore};
 use crate::failpoint;
 use crate::jail::RootJail;
 use crate::journal::{
-    JournalOp, JournalPhase, fsync_dir, read_journal, stage_and_write_journal, sync_file_writable,
-    tx_journal_path, tx_undo_dir, write_journal_atomic,
+    JournalOp, JournalPhase, cleanup_stage_dir, fsync_dir, read_journal, stage_and_write_journal,
+    sync_file_writable, tx_journal_path, tx_undo_dir, write_journal_atomic,
 };
 use crate::lock::{LockGuard, acquire_locks};
 use crate::manifest::{EntryKind, SAMPLED_HASH_THRESHOLD_BYTES, hash_open_file};
@@ -688,7 +688,7 @@ impl Store {
         }
         failpoint::hit("after_apply_all");
 
-        let _ = fs::remove_dir_all(&stage_dir);
+        cleanup_stage_dir(&root, &stage_dir);
         fsync_dir(&root)?;
 
         journal.phase = JournalPhase::Committed;
@@ -2436,6 +2436,7 @@ mod tests {
             b"moved"
         );
 
+        assert!(!workspace.path().join(".dryrun_stage").exists());
         let undo_dir = crate::journal::tx_undo_dir(workspace.path(), tx);
         assert_eq!(
             std::fs::read(undo_dir.join("orig/keep.txt"))
